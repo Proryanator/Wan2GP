@@ -82,6 +82,23 @@ if not exist "loras\ltx2\ltx-2.3-foley-400-steps.safetensors" (
 :: Now setup the FastAPI server wrapper
 pushd "wgp_fastapi"
 call conda run -n wan2gp --live-stream uv sync
+popd
+
+:: Optional DLSS 5 runtime (DLSS-powered image/video upscaling and Neural Rendering)
+echo.
+echo ===== Optional DLSS 5 Runtime =====
+echo The DLSS 5 runtime enables DLSS-powered image and video upscaling and Neural
+echo Rendering. It downloads third-party binaries; read docs\DLSS5.md for the
+echo license and security warning before accepting.
+set /p INSTALL_DLSS5="Install the DLSS 5 runtime now? [y/N]: "
+if /i "%INSTALL_DLSS5%"=="y" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\install_dlss5.ps1"
+    if errorlevel 1 (
+        echo DLSS 5 runtime installation failed. Retry later with scripts\install_dlss5.bat
+    )
+) else (
+    echo Skipping DLSS 5 runtime. Install it later by running scripts\install_dlss5.bat
+)
 
 echo Setup done. Please open 'run.bat' to run the server.
 
