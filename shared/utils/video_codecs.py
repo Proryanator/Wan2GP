@@ -28,10 +28,7 @@ HARDWARE_VIDEO_ENCODING_CHOICES = [
 # NVENC settings giving the quality and size of the CPU encoder they replace (Y-PSNR on 1920x1056 footage: x264 CRF 10 52.4 dB, NVENC CQ 10
 # 52.5 dB, same size, 3x faster; x264 CRF 0 and NVENC lossless both lossless; x265 CRF 8 / 18 / 28 51.2 / 45.3 / 39.6 dB, HEVC NVENC CQ 10 / 21
 # / 31 51.3 / 45.6 / 40.5 dB, 5 % smaller to 5 % larger). The other choices (x264 4:4:4 or FFV1 lossless, ProRes, DNxHR) stay on the CPU.
-# -bf 0 disables B-frames. NVENC's B-frame reordering (the MP4 ctts box) and open-GOP output breaks streaming playback on iOS/AVPlayer
-# (a black preview that a downloaded file still plays locally), so the delivered codecs emit a closed-GOP, no-reorder stream instead.
-# It follows -tune hq so it overrides the B-frames that tune turns on.
-_NVENC_QUALITY = ["-tune", "hq", "-rc", "vbr", "-b:v", "0", "-maxrate", "500M", "-bf", "0"]
+_NVENC_QUALITY = ["-tune", "hq", "-rc", "vbr", "-b:v", "0", "-maxrate", "500M"]
 NVENC_VIDEO_CODECS = {
     "libx264_8": ("h264_nvenc", [*_NVENC_QUALITY, "-cq", "10", "-profile:v", "high"]),
     "libx264_10": ("h264_nvenc", ["-tune", "lossless"]),
@@ -39,7 +36,9 @@ NVENC_VIDEO_CODECS = {
     "libx265_18": ("hevc_nvenc", [*_NVENC_QUALITY, "-cq", "21"]),
     "libx265_8": ("hevc_nvenc", [*_NVENC_QUALITY, "-cq", "10"]),
 }
-_hardware_video_encoding = "auto"
+# Hardware encoding defaults off: NVENC's H.264/HEVC output (B-frame reordering, open-GOP) does not stream reliably to
+# iOS/AVPlayer, so it is opt-in. Set the Hardware Video Encoding config to "auto" to enable it on NVIDIA machines.
+_hardware_video_encoding = "off"
 _nvenc_probes = {}
 
 SUPPORTED_VIDEO_CONTAINERS = {"mkv", "mov", "mp4"}

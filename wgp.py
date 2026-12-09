@@ -2987,7 +2987,7 @@ if not Path(config_load_filename).is_file():
         attention_kit.CHUNKER_CONFIG_KEY: attention_kit.CHUNKER_DEFAULT,
         "clear_file_list" : 5,
         "keep_intermediate_sliding_windows": 1,
-        "video_hardware_encoding": "auto",
+        "video_hardware_encoding": "off",
         "background_video_save": False,
         "keep_resolution_on_model_switch": True,
         "enable_4k_resolutions": 0,
@@ -3875,7 +3875,7 @@ image_save_path = server_config.get("image_save_path", os.path.join(os.getcwd(),
 audio_save_path = server_config.get("audio_save_path", save_path)
 mesh_save_path = server_config.get("mesh_save_path", save_path)
 if not "video_output_codec" in server_config: server_config["video_output_codec"]= "libx264_8"
-if not "video_hardware_encoding" in server_config: server_config["video_hardware_encoding"]= "auto"
+if not "video_hardware_encoding" in server_config: server_config["video_hardware_encoding"]= "off"
 if not "background_video_save" in server_config: server_config["background_video_save"]= False
 set_hardware_video_encoding(server_config["video_hardware_encoding"])
 if not "hdr_video_crf" in server_config: server_config["hdr_video_crf"] = 8

@@ -966,7 +966,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 with gr.Tab("Outputs"):
                     self.video_container_choice = gr.Dropdown(choices=VIDEO_CONTAINER_CHOICES, value=self.server_config.get("video_container", "mp4"), label="Video Container")
                     self.video_output_codec_choice = gr.Dropdown(choices=SDR_VIDEO_CODEC_CHOICES, value=self.server_config.get("video_output_codec", "libx264_8"), label="SDR Video Codec")
-                    self.video_hardware_encoding_choice = gr.Dropdown(choices=HARDWARE_VIDEO_ENCODING_CHOICES, value=self.server_config.get("video_hardware_encoding", "auto"), label="Hardware Video Encoding",
+                    self.video_hardware_encoding_choice = gr.Dropdown(choices=HARDWARE_VIDEO_ENCODING_CHOICES, value=self.server_config.get("video_hardware_encoding", "off"), label="Hardware Video Encoding",
                         info="Encodes the x264 and x265 choices on the NVIDIA GPU's video encoder (NVENC): about 3 times faster than the CPU at the same quality. The lossless 4:4:4, ProRes, DNxHR and HDR codecs stay on the CPU.")
                     self.background_video_save_choice = gr.Checkbox(value=bool(self.server_config.get("background_video_save", False)), label="Save Videos in the Background",
                         info="The next item (sliding window, sample or queued task) is generated while a video is encoded and saved with its sound, metadata and side files. It may use up to about 0.8 GB more RAM per 5 seconds of 1080p video (3 GB at 4K, four times more with models that return float frames).")
