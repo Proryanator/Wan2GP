@@ -1,5 +1,6 @@
 import asyncio
 import glob
+import io
 import logging
 import os
 import platform
@@ -601,6 +602,135 @@ async def upscale(scale: int, image: UploadFile = File(None)):
     image_path = _save_upload_file(image, suffix=".png")
 
     return Response(upscaler.upscale(image_path, scale))
+
+
+# --- DLSS 5 upscale endpoint ---
+# Resolution targets and the upscale multipliers they may map to. The DLSS 5 modes
+# mirror postprocessing/dlss5/runtime.py NR_MODES; the Lanczos modes mirror
+# postprocessing/lanczos/wgp_bridge.py LanczosUpsampler.MULTIPLIERS.
+_DLSS5_TARGETS = {
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+    "1440p": (2560, 1440),
+    "4k": (3840, 2160),
+}
+_DLSS5_NR_MODES = (1.0, 1.5, 1.724, 2.0, 3.0)
+_LANCZOS_MODES = (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0)
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
+_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv", ".flv", ".ts"}
+
+
+def _pick_upscale_mode(required_scale: float, modes: tuple) -> float | None:
+    """Smallest mode multiplier that reaches at least the required scale, or None."""
+    for mode in modes:
+        if mode >= required_scale - 1e-6:
+            return mode
+    return None
+
+
+@app.post(
+    "/api/v1/dlss5-upscale",
+    summary="DLSS 5 Image and Video Upscale",
+    description="Upscale an image or video to a resolution target (720p, 1080p, 1440p, 4K). "
+    "With nr=true the upscale runs through DLSS 5 Neural Rendering (requires Windows and a compatible "
+    "NVIDIA RTX GPU; the smallest supported NR mode that reaches the target is used, so the output is "
+    "at least the target resolution). With nr=false a fast CPU Lanczos upscale is used instead. "
+    "Returns task_id immediately - poll /api/v1/tasks/{task_id} for status.",
+)
+async def dlss5_upscale(
+    target: str = Form(..., description="Resolution target: 720p, 1080p, 1440p or 4k"),
+    nr: bool = Form(True, description="Enable DLSS 5 Neural Rendering during the upscale"),
+    intensity: float = Form(1.0, description="DLSS 5 NR intensity, 0.0-2.0; only used when nr is true"),
+    media: UploadFile = File(..., description="Image or video file to upscale"),
+):
+    from shared.api import build_media_postprocessing_settings
+
+    target_key = target.strip().lower()
+    if target_key not in _DLSS5_TARGETS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown target '{target}'. Supported targets: {', '.join(sorted(_DLSS5_TARGETS))}.",
+        )
+    target_w, target_h = _DLSS5_TARGETS[target_key]
+    intensity = max(0.0, min(2.0, float(intensity)))
+
+    try:
+        # Detect image vs video from the upload name; fall back to decoding with PIL.
+        ext = os.path.splitext((media.filename or "").lower())[1]
+        if ext in _VIDEO_EXTENSIONS:
+            is_image = False
+        elif ext in _IMAGE_EXTENSIONS:
+            is_image = True
+        else:
+            try:
+                from PIL import Image
+
+                with Image.open(io.BytesIO(media.file.read())) as probe:
+                    probe.verify()
+                is_image = True
+            except Exception:
+                is_image = False
+            media.file.seek(0)
+
+        media_path = _save_upload_file(media, suffix=ext if ext in _VIDEO_EXTENSIONS else ".mp4")
+
+        if is_image:
+            from PIL import Image
+
+            with Image.open(media_path) as img:
+                src_w, src_h = img.size
+        else:
+            from shared.utils.utils import get_video_info
+
+            _, src_w, src_h, _ = get_video_info(media_path)
+
+        # Scale needed so the output covers the target on both sides (aspect preserved).
+        required_scale = max(target_w / src_w, target_h / src_h)
+        modes = _DLSS5_NR_MODES if nr else _LANCZOS_MODES
+        mode = _pick_upscale_mode(required_scale, modes)
+        if mode is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Input of {src_w}x{src_h} needs a x{required_scale:.2f} upscale to reach {target_key}, "
+                f"beyond the largest supported mode (x{max(modes)}).",
+            )
+
+        if nr:
+            try:
+                from postprocessing.dlss5.runtime import unavailable_reason
+
+                reason = unavailable_reason(temporal=False)
+            except Exception as e:
+                reason = f"could not verify the DLSS 5 runtime ({e})"
+            if reason:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"DLSS 5 Neural Rendering is unavailable: {reason}. See docs/DLSS5.md.",
+                )
+
+        settings = build_media_postprocessing_settings(
+            media_path,
+            spatial_upsampling=f"dlss5*{mode}" if nr else f"lanczos*{mode}",
+            spatial_postprocessing_parameters={"dlss_strength": intensity} if nr else None,
+        )
+        task_id = _queue_task(settings, endpoint="dlss5-upscale")
+        return JSONResponse(
+            content={
+                "task_id": task_id,
+                "target": target_key,
+                "mode": mode,
+                "neural_rendering": nr,
+            }
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+
+        print(f"[ERROR] dlss5-upscale endpoint failed: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post(
