@@ -712,6 +712,7 @@ async def dlss5_upscale(
             media_path,
             spatial_upsampling=f"dlss5*{mode}" if nr else f"lanczos*{mode}",
             spatial_postprocessing_parameters={"dlss_strength": intensity} if nr else None,
+            return_media=True,
         )
         task_id = _queue_task(settings, endpoint="dlss5-upscale")
         return JSONResponse(
