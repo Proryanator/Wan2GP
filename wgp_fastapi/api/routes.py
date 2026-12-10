@@ -635,7 +635,8 @@ def _pick_upscale_mode(required_scale: float, modes: tuple) -> float | None:
     "With nr=true the upscale runs through DLSS 5 Neural Rendering (requires Windows and a compatible "
     "NVIDIA RTX GPU; the smallest supported NR mode that reaches the target is used, so the output is "
     "at least the target resolution). With nr=false a fast CPU Lanczos upscale is used instead. "
-    "Returns task_id immediately - poll /api/v1/tasks/{task_id} for status.",
+    "The request blocks until the upscale finishes and the upscaled file is returned directly "
+    "in the response body.",
 )
 async def dlss5_upscale(
     target: str = Form(..., description="Resolution target: 720p, 1080p, 1440p or 4k"),
@@ -714,15 +715,6 @@ async def dlss5_upscale(
             spatial_postprocessing_parameters={"dlss_strength": intensity} if nr else None,
         )
         task_id = _queue_task(settings, endpoint="dlss5-upscale")
-        return JSONResponse(
-            content={
-                "task_id": task_id,
-                "target": target_key,
-                "mode": mode,
-                "neural_rendering": nr,
-            }
-        )
-
     except HTTPException:
         raise
     except Exception as e:
@@ -731,6 +723,44 @@ async def dlss5_upscale(
         print(f"[ERROR] dlss5-upscale endpoint failed: {e}")
         print(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
+
+    # Wait for the queued task to finish, then return the upscaled file directly,
+    # mirroring the synchronous /api/v1/upscale endpoint.
+    output_path = await _wait_for_task_output(task_id)
+    return FileResponse(output_path)
+
+
+async def _wait_for_task_output(task_id: str, timeout: float = 3600.0) -> str:
+    """Poll a queued task until it completes and return its first generated file path.
+
+    Raises HTTPException on failure or timeout. The async event loop is not
+    blocked while waiting, so other requests keep being served.
+    """
+    waited = 0.0
+    interval = 0.5
+    while True:
+        task = _tasks.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=500, detail=f"Task {task_id} vanished from the task registry.")
+        if task["status"] in (TASK_SUCCESS, TASK_FAILED):
+            break
+        if waited >= timeout:
+            raise HTTPException(
+                status_code=504,
+                detail=f"Upscale task {task_id} did not finish within {timeout:.0f}s. "
+                f"It may still complete; check /api/v1/tasks/{task_id}.",
+            )
+        await asyncio.sleep(interval)
+        waited += interval
+
+    task = _tasks[task_id]
+    result = task.get("result")
+    if task["status"] != TASK_SUCCESS or not result or not result.success or not result.generated_files:
+        errors = [e.message for e in (result.errors if result else [])]
+        detail = "; ".join(errors) if errors else "Upscale task failed without a reported error."
+        raise HTTPException(status_code=500, detail=detail)
+
+    return result.generated_files[0]
 
 
 @app.post(
