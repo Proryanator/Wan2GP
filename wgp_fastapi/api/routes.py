@@ -628,6 +628,79 @@ def _pick_upscale_mode(required_scale: float, modes: tuple) -> float | None:
     return None
 
 
+def _run_direct_upscale(media_path: str, is_image: bool, value: str, parameter_values) -> str:
+    """Upscale media through Wan2GP's spatial upsamplers without the task queue.
+
+    Mirrors how wgp.py orchestrates late post-processing (edit_postprocessing mode):
+    the media is loaded as a [C, F, H, W] uint8 tensor, run through the registered
+    upsampler (DLSS 5 Neural Rendering or Lanczos) and saved to outputs/. Returns the
+    output file path, like wgp_fastapi.upscaler.upscale used by /api/v1/upscale.
+    """
+    import numpy as np
+    import torch
+
+    from shared.utils.audio_video import save_image, save_video
+    from shared.utils.utils import get_video_info_details
+
+    session = _get_wgp_session()
+    module = session._ensure_runtime().module
+    server_config = module.server_config
+
+    if is_image:
+        image = module.convert_image(module._open_image_input(media_path))
+        sample = torch.from_numpy(np.array(image).astype(np.uint8)).unsqueeze(0).permute(-1, 0, 1, 2)
+        sample = module.perform_image_spatial_upsampling(
+            sample, value, seed=0, fps=24.0, prompt="", negative_prompt="",
+            parameter_values=parameter_values,
+        )
+        if sample is None:
+            raise RuntimeError("Upscale was aborted or produced no output.")
+        out_path = os.path.join(output_dir, f"{uuid.uuid4()}.png")
+        return save_image(sample[:, 0], out_path, quality=server_config.get("image_output_codec", None))
+
+    media_info = get_video_info_details(media_path)
+    fps = float(media_info["fps_float"] or media_info["fps"])
+    width, height, frames_count = media_info["display_width"], media_info["display_height"], media_info["frame_count"]
+    spatial_options = dict(seed=0, fps=fps, prompt="", negative_prompt="", parameter_values=parameter_values)
+    out_path = os.path.join(output_dir, f"{uuid.uuid4()}.mp4")
+
+    from postprocessing import chunking
+
+    if chunking.whole_video_reasons("", value):
+        # The upsampler takes the video in one piece: load it whole (capped, like the pipeline).
+        frames_count = min(frames_count, module.max_frames_in_memory)
+        sample = module.get_resampled_video(media_path, 0, frames_count, None).permute(-1, 0, 1, 2)
+        sample = module.perform_spatial_upsampling(
+            sample, value, seed=0, fps=fps, prompt="", negative_prompt="",
+            parameter_values=parameter_values,
+        )
+        if sample is None:
+            raise RuntimeError("Upscale was aborted or produced no output.")
+        return save_video(
+            tensor=sample[None], save_file=out_path, fps=fps, nrow=1, normalize=True,
+            value_range=(-1, 1), codec_type=server_config.get("video_output_codec", None),
+            container=server_config.get("video_container", "mp4"),
+        )
+
+    # A long video goes through its upsampler a chunk at a time, as save_video reads it.
+    gen = {}
+    chunked_video = module.chunked_postprocessing(
+        lambda start, count: module.get_resampled_video(media_path, start, count, None),
+        frames_count, width, height, fps, "", value, 0, 0.5, spatial_options, gen,
+        lambda *args, **kwargs: None, "Upscale",
+    )
+    result = save_video(
+        tensor=chunked_video, save_file=out_path, fps=fps, nrow=1, normalize=True,
+        value_range=(-1, 1), codec_type=server_config.get("video_output_codec", None),
+        container=server_config.get("video_container", "mp4"),
+    )
+    if chunked_video.aborted or gen.get("abort", False) or result is None:
+        if result is not None and os.path.isfile(result):
+            os.remove(result)
+        raise RuntimeError("Upscale was aborted or produced no output.")
+    return result
+
+
 @app.post(
     "/api/v1/dlss5-upscale",
     summary="DLSS 5 Image and Video Upscale",
@@ -635,7 +708,8 @@ def _pick_upscale_mode(required_scale: float, modes: tuple) -> float | None:
     "With nr=true the upscale runs through DLSS 5 Neural Rendering (requires Windows and a compatible "
     "NVIDIA RTX GPU; the smallest supported NR mode that reaches the target is used, so the output is "
     "at least the target resolution). With nr=false a fast CPU Lanczos upscale is used instead. "
-    "Returns task_id immediately - poll /api/v1/tasks/{task_id} for status.",
+    "The request blocks until the upscale finishes and the upscaled file path is returned "
+    "directly in the response body, like /api/v1/upscale.",
 )
 async def dlss5_upscale(
     target: str = Form(..., description="Resolution target: 720p, 1080p, 1440p or 4k"),
@@ -643,8 +717,6 @@ async def dlss5_upscale(
     intensity: float = Form(1.0, description="DLSS 5 NR intensity, 0.0-2.0; only used when nr is true"),
     media: UploadFile = File(..., description="Image or video file to upscale"),
 ):
-    from shared.api import build_media_postprocessing_settings
-
     target_key = target.strip().lower()
     if target_key not in _DLSS5_TARGETS:
         raise HTTPException(
@@ -708,21 +780,8 @@ async def dlss5_upscale(
                     detail=f"DLSS 5 Neural Rendering is unavailable: {reason}. See docs/DLSS5.md.",
                 )
 
-        settings = build_media_postprocessing_settings(
-            media_path,
-            spatial_upsampling=f"dlss5*{mode}" if nr else f"lanczos*{mode}",
-            spatial_postprocessing_parameters={"dlss_strength": intensity} if nr else None,
-        )
-        task_id = _queue_task(settings, endpoint="dlss5-upscale")
-        return JSONResponse(
-            content={
-                "task_id": task_id,
-                "target": target_key,
-                "mode": mode,
-                "neural_rendering": nr,
-            }
-        )
-
+        value = f"dlss5*{mode}" if nr else f"lanczos*{mode}"
+        parameter_values = {"dlss_strength": intensity} if nr else None
     except HTTPException:
         raise
     except Exception as e:
@@ -731,6 +790,18 @@ async def dlss5_upscale(
         print(f"[ERROR] dlss5-upscale endpoint failed: {e}")
         print(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
+
+    # Run the upscale directly (no task queue) off the event loop, then return the
+    # output file path in the response body, mirroring the legacy /api/v1/upscale.
+    try:
+        output_path = await asyncio.to_thread(_run_direct_upscale, media_path, is_image, value, parameter_values)
+    except Exception as e:
+        import traceback
+
+        print(f"[ERROR] dlss5-upscale failed: {e}")
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+    return Response(output_path)
 
 
 @app.post(
