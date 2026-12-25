@@ -2,9 +2,10 @@
 // Shot inspector: watch and compare takes, judge them, and edit everything the director will use.
 import { COMPARE_SEEK, bindCompareSeek } from './ui.js';
 import { askForFix } from './fix.js';
+import { ideasFor, ideasHtml, bindIdeas, askForIdeas } from './ideas.js';
 import { state, actions } from './app.js';
 import { api } from './api.js';
-import { icon, esc, art, fieldSaver, formatDuration, toast, promptDialog, menu, confirmDialog, shotRefs, shotText, availability, pickFiles } from './ui.js';
+import { icon, esc, art, h, ago, fieldSaver, formatDuration, toast, promptDialog, menu, confirmDialog, shotRefs, shotText, availability, pickFiles } from './ui.js';
 import { shotMenu, notFinal, finalTier, tierToggle, bindTierToggle } from './storyboard.js';
 import { showItem } from './bin.js';
 import { choiceLabel, rulesButton, showRules, templateLabel } from './models.js';
@@ -20,6 +21,30 @@ export async function rerun(shotId) {
 // Another take of each, with a new seed, at the size the Draft / Final choice says
 export const reshoot = shotIds => renderNow(shotIds, finalTier(state.doc), true);
 export const reshootSize = doc => finalTier(doc) || !doc.brief.draft_resolution ? doc.brief.resolution : doc.brief.draft_resolution;
+
+// The way back from WanGP's video generator: one of its latest generations, chosen by sight, becomes the shot's take (copied into the production).
+async function takeFromWanGP(shotId) {
+  let items;
+  try { items = await api.wangpGenerations(); } catch (error) { toast(error.message, 'error'); return; }
+  if (!items.length) { toast('WanGP\'s gallery has no video or picture yet: generate the shot in its video generator first.'); return; }
+  const back = h(`<div class="modal-back"><div class="modal from-wangp" role="dialog" aria-modal="true"><h3>Take a video made in WanGP</h3>
+    <p>The latest videos and pictures of WanGP's gallery: the one you choose is copied into the production as this shot's take.</p>
+    <div class="from-wangp-grid">${items.map(item => `<button class="from-wangp-item" data-media="${esc(item.id)}" title="${esc(item.name)}">${item.kind === 'image'
+      ? `<img src="${api.wangpGeneration(item.id)}" alt="" loading="lazy">` : `<video src="${api.wangpGeneration(item.id)}#t=0.5" preload="metadata" muted></video>`}<span>${esc(item.name.replace(/^\d{4}-\d\d-\d\d-\d\dh\d\dm\d\ds_seed\d+_/, ''))}</span><span class="muted">${ago(item.time)}</span></button>`).join('')}</div>
+    <div class="actions"><button class="btn ghost" data-r="0">Cancel</button></div></div></div>`);
+  const close = () => { back.remove(); document.removeEventListener('keydown', keys); };
+  const keys = event => { if (event.key === 'Escape') { event.stopPropagation(); close(); } };
+  back.addEventListener('click', async event => {
+    const item = event.target.closest('[data-media]');
+    if (event.target === back || event.target.closest('[data-r="0"]')) close();
+    else if (item) {
+      item.disabled = true;
+      try { await api.takeFromWanGP(state.pid, shotId, item.dataset.media); close(); toast('It is this shot\'s take now.', 'ok'); } catch (error) { item.disabled = false; toast(error.message, 'error', 7000); }
+    }
+  });
+  document.addEventListener('keydown', keys);
+  document.getElementById('overlay-root').append(back);
+}
 
 export async function renderNow(shotIds, final = false, newSeed = null) {
   try { await api.renderNow(state.pid, shotIds, final, newSeed); toast(shotIds.length > 1 ? `Rendering ${shotIds.length} shots…` : 'Rendering…'); } catch (error) { toast(error.message, 'error', 7000); }
@@ -49,7 +74,7 @@ export function mountInspector(root) {
   let shownId = null, compareId = null, sourceOn = false, signatureShown = '', promptOpen = false;  // the prompt is the showrunner's: folded unless opened
   const saveShot = fieldSaver((shotId, fields) => actions.ops([{ op: 'update_shot', shot: shotId, fields }], { quiet: true }).catch(error => toast(error.message, 'error')), 500);
   // what the panel shows of a shot: the shot, the take tier, and whether the showrunner's buttons are available (they follow its task)
-  const signature = shot => JSON.stringify(shot) + state.shootTier + actions.directorBlocked();
+  const signature = shot => JSON.stringify(shot) + JSON.stringify(ideasFor('shot', shot.id)) + state.shootTier + actions.directorBlocked();
 
   function render() {
     const scroll = root.scrollTop, same = state.selection.size === 1 && [...state.selection][0] === shownId;
@@ -76,9 +101,10 @@ export function mountInspector(root) {
     const drafts = doc.brief.draft_resolution, busy = rendering ? 'This shot is rendering: wait for its take.' : '';
     const final = finalTier(doc);
     const retake = remake && !final && shot.takes.length;  // as the Board's toolbar: a remake shot with a take gets Render again, not the showrunner's Shoot
+    const generatorButton = remake || shot.generation?.template === 'draw_svg' ? '' : `<button class="btn" id="i-generator" ${availability(rendering ? 'This shot is rendering: wait for its take.' : actions.generatorBlocked(), 'Opens it in WanGP\'s video generator, with the model, prompt and pictures Render now would use, to change it there by hand')}>${icon('expand')} Video Generator</button><button class="btn" id="i-from-wangp" ${availability(rendering ? 'This shot is rendering: wait for its take.' : '', 'Pick a video you made in WanGP (in its video generator) as this shot\'s take')}>${icon('download')} From WanGP…</button>`;
     const shootButtons = !drafts || take?.kept_source ? '' : `${tierToggle(doc)}${retake ? '' : `<button class="btn ${final && take?.tier === 'draft' ? 'primary' : ''}" id="i-shoot" ${availability(busy || (final ? actions.renderBlocked() || (notFinal(doc, [shot]).length ? '' : 'This shot already has a final take: Render again makes another.') : actions.directorBlocked()), final ? 'Renders it at the target size now, with the prompt, seed and pictures of its take: no language model, and nobody looks at the take' : 'The showrunner renders it at the draft size and looks at the take')}>${icon(final ? 'bolt' : 'clapper')} Shoot this shot</button>`}`;
     root.innerHTML = `<div class="inspector">
-      <div class="insp-head"><span class="shot-num">${index + 1}</span><input class="input bare grow" id="i-title" value="${esc(shot.title)}" placeholder="Shot ${index + 1}" style="font-weight:650;font-size:15px">
+      <div class="insp-head"><button class="btn small icon ghost" id="i-prev" ${index ? 'title="Previous shot"' : 'disabled title="This is the first shot"'}><span style="display:inline-flex;transform:scaleX(-1)">${icon('chevron')}</span></button><span class="shot-num">${index + 1}</span><button class="btn small icon ghost" id="i-next" ${index < doc.shots.length - 1 ? 'title="Next shot"' : 'disabled title="This is the last shot"'}>${icon('chevron')}</button><input class="input bare grow" id="i-title" value="${esc(shot.title)}" placeholder="Shot ${index + 1}" style="font-weight:650;font-size:15px">
         <button class="btn small icon ${shot.locked ? 'active' : ''}" id="i-lock" title="${shot.locked ? 'Locked: the showrunner keeps it. Click to unlock' : 'Lock: the showrunner will not change it'}">${icon(shot.locked ? 'lock' : 'unlock')}</button>
         ${take ? `<button class="btn small icon approve ${shot.status === 'approved' ? 'active' : ''}" id="i-approve" title="${shot.status === 'approved' ? 'Approved: click to take your approval back' : doc.brief.review_before_edit ? 'Approve this take: the showrunner waits for your approval before the edit' : 'Mark this take as approved. A note for yourself: it changes nothing unless Review the takes is on in the Brief'}">${icon('check')}</button>` : ''}
         ${take && doc.brief.review_before_edit ? `<button class="btn small icon reject ${shot.status === 'rejected' && verdict?.by === 'user' ? 'active' : ''}" id="i-reject" title="Mark the take for a redo, with a note for the showrunner, and carry on reviewing">${icon('x')}</button>` : ''}
@@ -86,7 +112,7 @@ export function mountInspector(root) {
       <div class="player" id="i-player">${playerHtml(shot, take, compare)}</div>
       ${remakeFrames(shot)}${endsField(shot, doc)}
       ${shot.takes.length ? `<div><div class="label">${icon('layers')} Takes <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500">click to use · right-click to compare or remove</span></div>
-        <div class="takes">${shot.source_range ? `<div class="take ${sourceOn || compare?.id === 'source' ? 'cmp' : ''}" data-source title="Your video: click to watch it here, right-click to compare it with the used take"><img src="${shot.source_poster ? actions.file(shot.source_poster) : ''}" alt=""><span class="take-label">Source</span></div>` : ''}${shot.takes.map((item, number) => `<div class="take ${item.id === take?.id ? 'on' : ''} ${item.id === compare?.id ? 'cmp' : ''}" data-take="${item.id}" title="${esc(shotText(item.note || "", doc.shots, doc.cast))} · ${item.by === 'deepy' ? 'the showrunner' : item.by === 'user' ? 'you' : item.by}">
+        <div class="takes">${shot.staged && settings.video_guide ? `<div class="take ${sourceOn || compare?.id === 'source' ? 'cmp' : ''}" data-source title="The 3D mock-up this shot is filmed from: click to watch it here, right-click to compare it with the used take"><div style="aspect-ratio:16/9;${art(shot.id)}"></div><span class="take-label">Mock-up</span></div>` : ''}${shot.source_range ? `<div class="take ${sourceOn || compare?.id === 'source' ? 'cmp' : ''}" data-source title="Your video: click to watch it here, right-click to compare it with the used take"><img src="${shot.source_poster ? actions.file(shot.source_poster) : ''}" alt=""><span class="take-label">Source</span></div>` : ''}${shot.takes.map((item, number) => `<div class="take ${item.id === take?.id ? 'on' : ''} ${item.id === compare?.id ? 'cmp' : ''}" data-take="${item.id}" title="${esc(shotText(item.note || "", doc.shots, doc.cast))} · ${item.by === 'deepy' ? 'the showrunner' : item.by === 'user' ? 'you' : item.by}">
           ${item.poster ? `<img src="${actions.file(item.poster)}" alt="">` : `<div style="aspect-ratio:16/9;${art(item.id)}"></div>`}<span class="take-label">T${number + 1}${item.kept_source ? ' · kept' : drafts && item.height ? ` · ${Math.min(item.width, item.height)}p` : item.duration_s ? ` · ${keptSeconds(shot, item).toFixed(1)}s` : ''}</span>
           ${item.verdict ? `<span class="verdict-dot" style="background:${item.verdict.ok ? 'var(--green)' : 'var(--red)'}"></span>` : ''}</div>`).join('')}</div></div>` : ''}
       ${shot.status === 'failed' ? failure(shot, doc) : ''}
@@ -94,21 +120,25 @@ export function mountInspector(root) {
           ${shootButtons}
           <button class="btn ${drafts && take?.tier === 'draft' ? '' : 'primary'}" id="i-fix" ${availability(actions.directorBlocked(), 'Say what is wrong or what should change: the showrunner fixes this shot and keeps the rest')}>${icon('director')} Fix…</button>
           ${doc.brief.review_before_edit ? `<button class="btn reject ${shot.status === 'rejected' && verdict?.by === 'user' ? 'active' : ''}" id="i-reject" title="Mark the take for a redo, with a note for the showrunner, and carry on reviewing">${icon('x')} Redo…</button>` : ''}
-          ${take.settings && Object.keys(take.settings).length ? `<button class="btn" id="i-rerun" ${availability(rendering ? 'This shot is rendering: wait for its take.' : '', 'Another take now, with the same prompt and pictures and a new seed, without the showrunner: nobody is told what was wrong. To say it, use Fix.')}>${icon('refresh')} Render again</button>` : ''}</div>
+          ${take.settings && Object.keys(take.settings).length ? `<button class="btn" id="i-rerun" ${availability(rendering ? 'This shot is rendering: wait for its take.' : '', 'Another take now, with the same prompt and pictures and a new seed, without the showrunner: nobody is told what was wrong. To say it, use Fix.')}>${icon('refresh')} Render again</button>` : ''}${generatorButton}</div>
         ${[verdict, verdict?.by === 'user' && take.showrunner_verdict].filter(Boolean).map(item => `<div class="verdict-note ${item.ok ? 'ok' : 'bad'}">${icon(item.ok ? 'check' : 'alert')}<span><b>${item.by === 'user' ? 'You' : 'Showrunner'}:</b> ${shotRefs(item.note || (item.by === 'user' ? (item.ok ? 'Approved.' : 'Marked for a redo.') : item.ok ? 'Good take.' : 'Needs a retry.'), doc.shots, doc.cast)}</span></div>`).join('')}
         ${heardHtml(take, shot)}${checksHtml(take, shot)}` : `<div class="verdict-row">${shootButtons}${drafts ? '' : `<button class="btn primary" id="i-shoot" ${availability(rendering ? 'This shot is rendering: wait for its take.' : actions.directorBlocked())}>${icon('clapper')} ${rendering ? 'Rendering…' : 'Shoot this shot'}</button>`}
           ${rendering ? '' : `<button class="btn" id="i-render" ${availability(actions.renderBlocked(), 'Renders it now from its prompt, without the showrunner: no language model, and nobody checks the take. Without a prompt, one is made from what you wrote on the shot.')}>${icon('bolt')} Render now</button>`}
-          ${rendering || remake ? '' : `<button class="btn" id="i-own-take" title="A video or a picture of yours as this shot's take, instead of rendering one">${icon('upload')} Use my video…</button>`}</div>`}
+          ${rendering || remake ? '' : `<button class="btn" id="i-own-take" title="A video or a picture of yours as this shot's take, instead of rendering one">${icon('upload')} Use my video…</button>`}${generatorButton}</div>`}
       ${remake ? '<div class="together-note" id="i-together" hidden></div>' : ''}
       <div class="field"><div class="label">${icon('sparkles')} What happens</div><textarea class="textarea" id="i-intent" rows="3" placeholder="${{ music_video: 'The singer turns to the camera as the chorus starts…', ad: 'The product in use, close up, the moment it pays off…', story: 'The fox finds the lantern at the edge of the wood…', remake: 'What changes in this shot: who replaces whom, what is removed or restyled…' }[doc.brief.kind] || 'She hears the radio crackle and turns to the window…'}">${esc(shot.intent)}</textarea></div>
-      <div class="field"${notForRemake}><div class="label">${icon('chat')} Dialogue <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500">${settings.audio_guide && !shot.audio_slice ? 'the words of your audio, for the subtitles' : doc.brief.voices_from_model && !['music_video', 'story'].includes(doc.brief.kind) ? 'the video model says these words: they join the prompt when the shot renders' : 'words spoken or sung in this shot'}</span></div>
+      ${remake || shot.generation?.template === 'draw_svg' ? '' : `<div class="field"><div class="label">${icon('wand')} Ideas <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500">${ideasFor('shot', shot.id).length ? 'the showrunner\'s: nothing changes until you use one' : 'other ways to make this shot, with a concept picture'}</span></div>
+        ${ideasHtml(ideasFor('shot', shot.id), 'What happens becomes this idea, and its picture the shot\'s start picture (or a reference): the prompt is written again before the next render')}
+        <button class="btn small ghost" id="i-ideas" style="align-self:flex-start" ${availability(actions.directorBlocked(), 'Asks the showrunner for three other ways to make this shot, each with a concept picture. The shot stays as it is until you use one')}>${icon('sparkles')} Suggest ideas…</button></div>`}
+      ${doc.brief.screenplay_3d && !remake && shot.generation?.template !== 'draw_svg' ? `<div class="field"><div class="label">${icon('video')} Motion in this shot <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500">what moves, and how the camera moves: the showrunner stages it in 3D</span></div><textarea class="textarea" id="i-motion" rows="2" placeholder="She runs in from the door and stops at the bench; the camera pushes in slowly…">${esc(shot.motion || '')}</textarea></div>` : ''}
+      <div class="field"${notForRemake}><div class="label">${icon('chat')} Dialogue <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500">${shot.staged ? 'the video model says these words, in the voices of the cast' : settings.audio_guide && !shot.audio_slice ? 'the words of your audio, for the subtitles' : doc.brief.voices_from_model && !['music_video', 'story'].includes(doc.brief.kind) ? 'the video model says these words: they join the prompt when the shot renders' : 'words spoken or sung in this shot'}</span></div>
         <div class="dialogue" id="i-dialogue">${(shot.dialogue || []).map(item => lineRow(item, doc)).join('')}</div>
         <button class="btn small ghost" id="i-add-line" style="align-self:flex-start">${icon('plus')} Line</button>
-        ${doc.brief.voices_from_model && !['music_video', 'story'].includes(doc.brief.kind) && (shot.dialogue || []).length && !(settings.audio_guide && !shot.audio_slice) ? `<label class="row muted" style="font-size:12.5px;cursor:pointer;gap:10px" title="After each take, the shot starts just before its first line and ends just before any word the model adds after its last line. Turn it off for a shot that should run on."><span class="toggle ${shot.cut_extra_words !== false ? 'on' : ''}" id="i-cut-words"></span>Cut words that are not in these lines</label>` : ''}</div>
-      ${remake || shot.generation?.template === 'draw_svg' ? '' : ownAudioField(shot)}
+        ${(doc.brief.voices_from_model || shot.staged) && !['music_video', 'story'].includes(doc.brief.kind) && (shot.dialogue || []).length && (shot.staged || !(settings.audio_guide && !shot.audio_slice)) ? `<label class="row muted" style="font-size:12.5px;cursor:pointer;gap:10px" title="After each take, the shot starts just before its first line and ends just before any word the model adds after its last line. Turn it off for a shot that should run on."><span class="toggle ${shot.cut_extra_words !== false ? 'on' : ''}" id="i-cut-words"></span>Cut words that are not in these lines</label>` : ''}</div>
+      ${remake || shot.staged || shot.generation?.template === 'draw_svg' ? '' : ownAudioField(shot)}
       <details class="details" id="i-prompt-box" ${promptOpen ? 'open' : ''}><summary>${icon('chevron')} Prompt <span class="muted" id="i-count" style="font-weight:500">${remake ? 'what the model reads' : 'made from what happens, the camera and the cast'} · ${(settings.prompt || '').length} chars</span></summary>
         <textarea class="textarea" id="i-prompt" rows="6" style="margin-top:8px" placeholder="The showrunner writes the full generation prompt here. Render now makes one from what you wrote above.">${esc(settings.prompt || '')}</textarea></details>
-      ${shot.prompt_stale ? `<div class="muted" style="color:var(--amber);font-size:12px;margin-top:-4px">The prompt was written before your change of what happens: Fix… has the showrunner write it again, or edit it yourself.</div>` : ''}
+      ${shot.prompt_stale ? `<div class="muted" style="color:var(--amber);font-size:12px;margin-top:-4px">${shot.staged ? 'This shot was staged in 3D before your change: Fix… or Shoot has the showrunner stage it again.' : 'The prompt was written before your change of what happens: Fix… has the showrunner write it again, or edit it yourself.'}</div>` : ''}
       <div class="insp-grid">
         <div class="field"${notForRemake}><div class="label">${icon('clock')} Duration ${take?.duration_s ? `<span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500" title="What the edit plays of this shot's video">plays ${(segments(doc, actions.take).find(item => item.shot.id === shot.id)?.duration ?? 0).toFixed(1)} s of ${take.duration_s.toFixed(1)} s</span>` : ''}</div><input class="input" id="i-duration" type="number" min="0.5" max="60" step="0.1" value="${shot.duration_s ?? ''}"></div>
         <div class="field"><div class="label">${icon('layers')} Section</div><input class="input" id="i-section" list="i-sections" value="${esc(shot.section)}"><datalist id="i-sections">${sections.map(name => `<option value="${esc(name)}">`).join('')}</datalist></div>
@@ -142,7 +172,7 @@ export function mountInspector(root) {
 
   // How the shot starts and ends: from its prompt, on a picture, on a frame of another shot, or going on from the shot before it. A click on either opens its choices.
   function endsField(shot, doc) {
-    if (shot.source_range || shot.generation?.template === 'draw_svg') return '';
+    if (shot.source_range || shot.staged || shot.generation?.template === 'draw_svg') return '';
     const settings = shot.generation?.settings || {}, first = value => (Array.isArray(value) ? value[0] : value) || null;
     const side = which => {
       const picture = first(settings[which === 'start' ? 'image_start' : 'image_end']), link = shot[which === 'start' ? 'start_from' : 'end_on'], before = neighbour(doc, shot, -1);
@@ -203,18 +233,20 @@ export function mountInspector(root) {
   }
 
   function playerHtml(shot, take, compare) {
+    const mockup = shot.staged && shot.generation?.settings?.video_guide;  // a shot staged in 3D: the clip it is filmed from
+    if ((!take || sourceOn) && mockup) return `<video src="${actions.file(mockup)}" controls playsinline preload="metadata"></video><span class="player-source">${take ? '3D mock-up' : '3D mock-up: no take yet'}</span>`;
     if ((!take || sourceOn) && shot.source_range && shot.generation?.settings?.video_guide) return `<video src="${actions.sourcePart(shot)}" controls playsinline preload="metadata" poster="${shot.source_poster ? actions.file(shot.source_poster) : ''}"></video><span class="player-source">${take ? 'Source clip' : 'Source clip: no take yet'}</span>`;
     if (!take) return `<div class="ph-art" style="position:absolute;inset:0;${art(shot.id + shot.section, shot.intent)}"></div><div class="empty" style="color:rgba(255,255,255,.85)">${esc(shot.intent || 'Not shot yet')}</div>`;
     if (take.kind === 'image') return `<img src="${actions.file(take.path)}" alt="">`;
     if (take.kind === 'audio') return `<div class="empty"><audio controls src="${actions.file(take.path)}" style="width:90%"></audio></div>`;
     const loop = loopOn() ? 'loop' : '';
-    const played = item => item.id === 'source' ? actions.sourcePart(shot) : shot.source_range ? actions.takePart(shot, item) : actions.file(item.path);  // a remake's take runs on past its shot's cut: the player shows what the edit keeps
+    const played = item => item.id === 'source' ? (mockup ? actions.file(mockup) : actions.sourcePart(shot)) : shot.source_range ? actions.takePart(shot, item) : actions.file(item.path);  // a remake's take runs on past its shot's cut: the player shows what the edit keeps
     if (!compare) return `<video src="${played(take)}" controls ${loop} playsinline preload="metadata" poster="${take.poster ? actions.file(take.poster) : ''}"></video>
       <button class="btn small player-loop ${loop ? 'active' : ''}" id="i-loop" role="switch" aria-checked="${!!loop}" title="Play this video again and again">${icon('refresh')}<span>Loop</span></button>`;
     return `<video id="cmp-a" src="${played(take)}" ${loop} playsinline muted></video>
       <div class="compare" id="cmp-clip" style="clip-path:inset(0 0 0 50%)"><video id="cmp-b" src="${played(compare)}" ${loop} playsinline muted></video></div>
       <div class="compare-handle" id="cmp-handle" style="left:50%"></div>
-      <span class="tag compare-label" style="left:8px">A · used</span><span class="tag compare-label" style="right:8px;left:auto;background:rgba(56,225,208,.85);color:#002b28">${compare.id === 'source' ? 'Source' : 'B'}</span>
+      <span class="tag compare-label" style="left:8px">A · used</span><span class="tag compare-label" style="right:8px;left:auto;background:rgba(56,225,208,.85);color:#002b28">${compare.id === 'source' ? (mockup ? 'Mock-up' : 'Source') : 'B'}</span>
       ${COMPARE_SEEK}
       <div class="row" style="position:absolute;bottom:8px;left:50%;transform:translateX(-50%);z-index:4;flex-wrap:nowrap"><button class="btn small" id="cmp-play">${icon('play')} Play both</button>
         ${compare.id === 'source' ? '' : `<button class="btn small" id="cmp-use" title="Use take B in the edit">${icon('check')} Use B</button>`}<button class="btn small" id="cmp-done">${icon('x')} Done</button></div>`;
@@ -239,6 +271,7 @@ export function mountInspector(root) {
     if (take.duration_s) chips.push(`${icon('clock')}${keptSeconds(shot, take).toFixed(2)} s`);
     if (take.width) chips.push(`${icon('ratio')}${take.width}×${take.height}`);
     if (take.fps) chips.push(`${take.fps} fps`);
+    if (take.gpu_s) chips.push(`<span title="How long WanGP took to make this take">${icon('bolt')}made in ${formatDuration(take.gpu_s)}</span>`);
     if (Array.isArray(checks.black_ranges_seconds)) chips.push(checks.black_ranges_seconds.length ? `<span style="color:var(--red)">${icon('alert')}Black frames</span>` : `${icon('check')}No black frames`);
     if (Array.isArray(checks.cut_times_seconds)) chips.push(checks.cut_times_seconds.length ? `<span style="color:var(--amber)">${icon('scissors')}${checks.cut_times_seconds.length} cut(s) inside</span>` : `${icon('check')}One continuous shot`);
     if (checks.lufs != null) chips.push(`${icon('audio')}${checks.lufs} LUFS`);
@@ -250,6 +283,7 @@ export function mountInspector(root) {
     const field = (selector, key, transform = value => value) => root.querySelector(selector)?.addEventListener('input', event => saveShot(id, { [key]: transform(event.target.value) }));
     field('#i-title', 'title');
     field('#i-intent', 'intent');
+    field('#i-motion', 'motion');
     field('#i-camera', 'camera');
     field('#i-section', 'section');
     field('#i-notes', 'notes');
@@ -365,7 +399,12 @@ export function mountInspector(root) {
       };
     }
     root.querySelector('#i-render')?.addEventListener('click', () => renderNow([id]));
+    root.querySelector('#i-generator')?.addEventListener('click', () => actions.toGenerator(id));
+    root.querySelector('#i-from-wangp')?.addEventListener('click', () => takeFromWanGP(id));
     root.querySelector('#i-fix')?.addEventListener('click', () => askForFix([id]));
+    bindIdeas(root);
+    root.querySelector('#i-ideas')?.addEventListener('click', () => { saveShot.flush(); const number = state.doc.shots.findIndex(item => item.id === id) + 1; askForIdeas(`shot ${number}`, `Suggest three different ideas for shot ${number} (${id}) without changing it: other ways to make what happens, each in a sentence or two written as its new "what happens", with a concept picture made with the image template, in the production's style and format, the cast as they look now. Record each one with the idea action (shot ${id}, text, picture).`, { shots: [id] }); });
+    for (const [button, step] of [['#i-prev', -1], ['#i-next', 1]]) root.querySelector(button)?.addEventListener('click', () => { const shots = state.doc.shots, next = shots[shots.findIndex(item => item.id === id) + step]; if (next) actions.select(next.id); });
     if (root.querySelector('#i-reshoot')) root.querySelector('#i-reshoot').onclick = () => askForFix([id]);
     if (root.querySelector('#i-ask')) root.querySelector('#i-ask').onclick = async () => {
       const text = await promptDialog({ title: `Note for the showrunner about "${shot.title || id}"`, placeholder: 'Make it a slow push-in and keep her red coat…', multiline: true, ok: 'Send' });

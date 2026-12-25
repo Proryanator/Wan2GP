@@ -98,7 +98,10 @@ def _sagegp_dense_core(device, dtype, batch, queries, keys, heads, kv_heads, dim
     if (_fp4_scores is not None and quality == "fast" and not split_keys
             and _fp4_scores.eligible(device, dtype, batch, queries, keys, heads, kv_heads, dim)):
         return _fp4_scores
-    if (_precise is not None and quality == "regular" and not split_keys and queries > 8192 and _routed.supported(device, dtype)
+    # At 3k-8k rows the Precise schedule also pays for packing. Its sampled centering differs
+    # from Sage2's full mean, so retain the original cutoff under Preserve Precision.
+    if (_precise is not None and quality == "regular" and not split_keys
+            and (queries > 8192 or (queries >= 3072 and kernel_policy.allow_approximate())) and _routed.supported(device, dtype)
             and _precise.eligible(batch, queries, keys, heads, kv_heads, dim, dtype)):
         return _precise
     if (_routed is not None and quality in ("adaptive", "fast")
@@ -128,6 +131,16 @@ def prefix_staged(staged, device, dtype, head_dim, batch):
         return staged
     from shared import sagegp_prefix
     return (sagegp_prefix, sagegp_prefix.prefix_settings(None, device, False)) if sagegp_prefix.eligible(device, dtype, head_dim, batch) else staged
+
+
+def joined_prefix_staged(staged, device, dtype, queries, heads, kv_heads, dim, batch):
+    """Plain body of a joined cache or masked suffix. Never send the masked portion to the dense Precise kernel."""
+    from shared.kernels import kernel_policy
+    if (staged is None or staged[0] is not sage2_core or not kernel_policy.allow_approximate()
+            or queries < 512 or heads != kv_heads or heads > 1024 or batch != 1
+            or staged[1].get("qk_quant_gran") != "per_warp" or staged[1].get("pv_accum_dtype") != "fp32+fp16"):
+        return staged
+    return prefix_staged(staged, device, dtype, dim, batch)
 
 
 def kv_first_staged(staged, tensors, force_attention):
@@ -656,6 +669,9 @@ def _constrained_attention(qkv, mask, causal, window, q_lens, k_lens, scale, dro
     batch, heads, nq, _ = q.shape
     nk, value_dim = k.size(2), v.size(-1)
     out_dtype = q.dtype
+    if v.dtype == torch.bfloat16 and v.is_cuda and not bfloat16_supported:  # before Ampere SDPA has no fused BF16 kernel (its math one holds every score)
+        v = v.to(torch.float16)
+        mask = mask.to(torch.float16) if mask is not None and mask.dtype == torch.bfloat16 else mask  # (a float mask matches the queries)
     q, k = q.to(v.dtype), k.to(v.dtype)
     if mask is not None:
         mask = sage_attention_mask(mask)
@@ -743,6 +759,8 @@ def pay_attention(
     if attention_mask is not None and causal:
         raise ValueError("pay_attention received both attention_mask and causal=True; build a combined mask once and pass causal=False.")
     mode = force_attention or offload.shared_state["_attention"]
+    if mode in ("veda", "vsa"):  # attention of their own model's layers: every other call of the generation takes the selected mode
+        mode = force_attention = offload.shared_state.get("_attention_fallback") or get_default_attention_mode()
     if mode in sparge_core.MODES.values():
         if causal or window_size != (-1, -1) or dropout_p or q_lens is not None or k_lens is not None or softmax_scale is not None:
             if attention_mask is not None:
@@ -751,8 +769,11 @@ def pay_attention(
         hnd = [t.transpose(1, 2) for t in qkv_list]
         qkv_list.clear()
         return sparge_core.attention(hnd, attention_mask, mode=mode, recycle_q=recycle_q).transpose(1, 2)
+    # Sage2's 256-wide kernel accepts explicit masks but has no native causal mode.
+    # Build causal rows in bounded chunks through the shared masked backend.
     if (attention_mask is not None or window_size != (-1, -1) and mode != "flash"
-            or causal and mode not in ("sage", "sage2", "sdpa", "flash")):
+            or causal and mode not in ("sage", "sage2", "sdpa", "flash")
+            or causal and mode == "sage2" and qkv_list[0].size(-1) == 256):
         return _constrained_attention(qkv_list, attention_mask, causal, window_size, q_lens, k_lens, softmax_scale, dropout_p, mode, deterministic)
     if mode == "sol3" or mode == "sol" and sol_tau is not None:
         q,k,v = qkv_list
@@ -773,8 +794,6 @@ def pay_attention(
         del q,k,v
         force_attention = get_default_attention_mode()
     attn = offload.shared_state["_attention"] if force_attention== None else force_attention
-    if attn in ("veda", "vsa"):
-        attn = offload.shared_state.get("_attention_fallback") or get_default_attention_mode()
     attn = get_default_attention_mode() if attn in ("sol", "vdn") else attn
 
     q,k,v = qkv_list

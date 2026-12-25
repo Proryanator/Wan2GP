@@ -8,7 +8,11 @@ This document covers current command line options for WanGP. Deprecated Wan mode
 # Default launch
 python wgp.py
 
+# The queue of the last session reloaded but waiting: arrange it in Queue Management (every task can be moved or removed), then click Resume
+python wgp.py --paused
 ```
+
+The queue reloaded at startup comes from `queue.zip`, saved when WanGP closes, or with **Configuration > General > Save the Queue: Task by Task** from the `queue_tasks` folder, which also survives a crash.
 
 ## Deepy: Gradio, CLI or Web
 
@@ -35,6 +39,7 @@ Common Deepy launch options:
 | `--deepy-sessions-dir FOLDER` | Persistent-session location; see [session storage](#deepy-session-location) |
 | `--output-dir FOLDER` | Override image, video and audio output folders in CLI or Web mode |
 | `--deepy-voice-language CODE` | Overrides the configured microphone transcription language in Gradio or Web; `fr`, `en`, etc., or `auto` for detection |
+| `--no-deepy-scheduler` | Does not run Deepy's [scheduled jobs](DEEPY.md#scheduler-prime) in this WanGP. Useful for a second or a test WanGP: with one shared sessions folder, only one of them runs the jobs in any case |
 | `--debug-deepy FOLDER` | Deepy debug logs |
 | `--llm-io FOLDER` | LLM input/output transcripts; see [LLM I/O Transcript](#llm-io-transcript) |
 
@@ -187,7 +192,7 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 ### Model Configuration
 ```bash
 --quantize-transformer BOOL   # Enable/disable transformer quantization (default: True)
---compile                     # Enable PyTorch compilation (requires Triton)
+--compile                     # Use CUDA Graphs even if Transformer Compilation is disabled in the configuration
 --attention MODE              # Force attention mode: sdpa, flash, sage, sage2
 --profile NUMBER              # Performance profile 0-5, or 3.5 for 3+, 4.5 for 4+ (default: 4)
 --preload NUMBER              # Preload N MB of diffusion model in VRAM (Manual VRAM Preload for every kind of output)
@@ -195,7 +200,14 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 --save-quantized              # Save an INT8 Quanto checkpoint during model loading
 --convrot                     # With --save-quantized, save INT8 ConvRot instead of Quanto INT8
 --gpu DEVICE                  # Run on specific GPU device (e.g., "cuda:1")
+--offload-diagnostics         # Report offloading, CUDA graphs and reference cycles at release
 ```
+
+### Checking memory at model release
+
+Start WanGP with `python wgp.py --offload-diagnostics`. Generate with a model, then load a different model that releases the first. Check the console for warnings and the **Reference cycles at permanent release** section in `<outputs>/offload_diagnostics/*model_release*.md`. To read all release checks in an output directory, run `python -m mmgp.allocator.ram_debug cycles <output-directory>`.
+
+MMGP checks whether tensor storage loses its last owner during the two existing cleanup collections. It warns when at least 1 MiB of CPU or CUDA storage is freed this way at either point. A sample reference chain helps identify the code holding the tensor. These checks cover the whole process, so another active job can contribute. Diagnostic scans add time and temporary memory at release. Leave diagnostics off for performance comparisons.
 
 ### Performance Profiles
 - **Profile 0**: like Profile 4, models are sent to the GPU part by part, but no model keeps Reserved RAM for good: the parts of the model running are kept in Reserved RAM while it runs, then the RAM goes to the next model. Close to the speed of the profiles that keep models in Reserved RAM, with much less RAM. By default it also keeps in VRAM as much of each model as the generation leaves free, like Profile 3 (*VRAM Preload* below; choose *Manual* to set a fixed amount instead). The language models of Deepy and the prompt enhancer always run this way, with *Dynamic* preload, whatever the memory profile of your model, and get the CPU's help when they write (see *Language Models CPU Compute*)
@@ -226,13 +238,13 @@ For Flux dev at 1024x1024, a manual 6000 MB shortened the profile 4 steps by abo
 - Each denoising stage has its own preload: a low resolution first stage (LTX-2, two-pass H3) keeps more of the model in VRAM than the full resolution stage that follows, and each model of a two-model video generator (Wan 2.2) gets its own.
 - What is measured is kept for each model until WanGP closes or its definitions are refreshed (for instance after a finetune is edited), and is measured again with another quantization. Later generations with the same settings bring back at once the parts that were in VRAM.
 - If VRAM runs short anyway (another program took VRAM, or a later step needs more than the first), parts of the model that are quick to transfer leave the VRAM instead of an out of memory error, and the following steps of that resolution keep that much less in VRAM so that it does not happen again. The generated images and videos are the same as with a manual preload.
-- The VRAM stays filled during denoising: other programs that need VRAM at the same time get less. Not used with compilation (*Compile Transformer Model*) or when `--preload` is set.
+- The VRAM stays filled during denoising: other programs that need VRAM at the same time get less. Not used when `--preload` is set.
 
 ### Memory Management
 ```bash
 --perc-reserved-mem-max FLOAT # Share of RAM that pinning may lock, as a fraction (0.4 = 40%)
 ```
-Pinned ("reserved") RAM makes the transfers to the GPU fast, but nothing else can use it. *Configuration / RAM/VRAM Management / Reserved RAM for Pinning* sets the share of RAM that WanGP may pin, in percent (0 = automatic: 40% on Windows, 60% on Linux). `--perc-reserved-mem-max` takes precedence over this setting, which takes precedence over the `perc_reserved_mem_max` environment variable.
+Pinned ("reserved") RAM makes the transfers to the GPU fast, but nothing else can use it. *Configuration / RAM/VRAM Management / Reserved RAM for Pinning* sets the share of RAM that WanGP may pin, in percent (0 = automatic: 40% on Windows, 60% on Linux and on PCs whose GPU shares the system's memory, such as RTX Spark laptops). `--perc-reserved-mem-max` takes precedence over this setting, which takes precedence over the `perc_reserved_mem_max` environment variable.
 
 When the models do not all fit in it, WanGP reserves first the parts used at every step; with [Smart Memory Pinning](#smart-memory-pinning), the rest still reaches the GPU almost as fast, so a smaller share mostly costs speed on short steps.
 
@@ -296,7 +308,7 @@ The option keeps this cache in a folder of its own: `ComputeCache` in the WanGP 
 If generation is slower than expected, try **Configuration → Performance → Purge Triton Cache on Next Start**, then restart WanGP when your current work is finished. The button takes effect without saving your settings. At startup WanGP clears Triton's compiled kernels and saved performance probe results. Kernels compile and probes run again as each workload needs them, so the first generation can take longer. Other applications using the same Triton cache will also recompile kernels they use.
 
 ### Smart Memory Pinning
-*Configuration / RAM/VRAM Management / Smart Memory Pinning* (On by default) speeds up the models that the memory profile does not keep in Reserved RAM: the text encoders with Profile 4, every model with Profile 5, and the part of a model that does not fit when *Reserved RAM for Pinning* is low. With it, they reach the GPU almost as fast as the models kept in Reserved RAM, for about 1-2 GB of Reserved RAM.
+WanGP automatically uses a small buffer in Reserved RAM to transfer streamed blocks that the selected profile does not keep pinned. This helps text encoders with Profile 4, models with Profile 5 and any model that exceeds the pinning budget. The buffer typically uses 1–2 GB. Adjust *Configuration / RAM/VRAM Management / Reserved RAM for Pinning* to control how much RAM WanGP can reserve.
 
 - It helps most with Profile 5, with image models and other generations made of short steps (low resolutions, the first pass of distilled models), and on PCs with little RAM to reserve. With long steps (high resolutions, long videos), the difference is small.
 - Off: these models reach the GPU more slowly, and the 1-2 GB of Reserved RAM stay free for other programs.
@@ -387,7 +399,7 @@ With `--offline`, WanGP and the libraries it uses never download anything: model
 # Launch with specific model and loras
 python wgp.py ----lora-preset mystyle.lset
 
-# High-performance setup with compilation
+# High-performance setup
 python wgp.py --compile --attention sage2 --profile 3
 
 # Low VRAM setup

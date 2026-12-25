@@ -39,8 +39,6 @@ _sm120_cutlass = False
 _original_forward = None
 _ops_registered = False
 _fusion_logged = False
-_compile_cache_root = None
-_compile_cache_backend = None
 _kitchen_triton = None  # Triton INT8 kernels for the layers the Kitchen GEMM cannot take, when Kitchen is the backend
 _rotated_triton = None  # fused ConvRot Triton kernels for large inputs (Triton backend, or Kitchen's Triton route)
 _column_triton = None  # the same kernels' quantizer writing in place into a ColumnInput, when WGPKernels is the backend
@@ -48,29 +46,9 @@ _blockwise_triton = None
 _blockwise_required = False
 _kitchen_dlpack_export = None  # (Kitchen module, its own DLPack exporter, its own Hadamard builder) while WanGP's replace them
 _prepared_capture_streams = set()
-# Bump when changes to INT8 custom operators invalidate compiled graphs.
-_COMPILE_CACHE_VERSION = 4
 # Includes row quantization, a possible INT32 GEMM result, and a temporary output.
 # Never allocate an activation-sized quantization buffer for a whole video.
 _SCRATCH_BYTES = 16 * 1024 * 1024
-
-
-def prepare_compile_cache(enabled):
-    """Isolate compiled graphs by resolved backend; leave eager runs untouched."""
-    global _compile_cache_root, _compile_cache_backend
-    if not enabled or _compile_cache_backend == _backend:
-        return
-    from torch._inductor.runtime.runtime_utils import cache_dir
-
-    if _compile_cache_root is None:
-        _compile_cache_root = cache_dir()
-    path = os.path.join(_compile_cache_root, f"wangp_int8_v{_COMPILE_CACHE_VERSION}", _backend)
-    os.makedirs(path, exist_ok=True)
-    # Reset in-memory graphs as well when switching backends in the same process.
-    torch.compiler.reset()
-    os.environ["TORCHINDUCTOR_CACHE_DIR"] = path
-    _compile_cache_backend = _backend
-    print(f"[INT8] Compile Cache: {_backend} (v{_COMPILE_CACHE_VERSION}).")
 
 
 def _export_dlpack(tensor):
@@ -687,6 +665,11 @@ def _weight_scale(weight, n, device):
     return scale
 
 
+def _prepare_graph_scale(weight):
+    if hasattr(weight, "_scale") and hasattr(weight, "_data"):
+        _weight_scale(weight, weight._data.shape[0], weight._data.device)
+
+
 def _kitchen_gemm_takes(weight):
     return weight._data.shape[-1] % (16 if _kitchen_hip else 4) == 0 and weight._data.shape[0] % 4 == 0  # the kitchen GEMM rejects other widths
 
@@ -1198,8 +1181,22 @@ class _WgpRowProjection:
 
     @staticmethod
     def block_prepared(module, q, scales, dtype):
-        """The prepared input of INT8 rows q and their scales (rows, K / 128), made in the 'block' form by an outside quantizer."""
-        return _wgp.Prepared("block", q, None, scales, dtype)
+        """The prepared input of INT8 rows q and their scales (rows, K / 128), made in the 'block' form by an outside quantizer, or q itself when that
+        quantizer made the prepared input (a fused form)."""
+        return q if isinstance(q, _wgp.Prepared) else _wgp.Prepared("block", q, None, scales, dtype)
+
+    @staticmethod
+    def fused_form(module, rows):
+        """('wgp8', ConvRot group, path): the form in which an mmgp RowSource that makes this module's prepared input itself (fused_kinds, e.g.
+        shared.kernels.ops.rms_norm_modulate_source) gives `rows` rows, the path prepare() takes for rows of that count; None where that path is not known
+        without timing (prepare() chooses it then, on the rows themselves), for the few-token paths or a library without the fused producers."""
+        if not hasattr(_wgp, "rms_modulate_prepare"):
+            return None
+        _, group, precise, _ = _WgpRowProjection.key(module)
+        weight = module.qweight
+        n, k = weight._data.shape
+        path = _wgp.known_path(rows, n, k, group, precise, weight._data.device, _wgp._weight_scale_groups(_weight_scale(weight, n, weight._data.device)))
+        return ("wgp8", group, path) if path in ("exact", "block", "row") else None
 
     @staticmethod
     def prepare_into_at(module, prepared, x, counter, first, step):
@@ -1212,7 +1209,27 @@ class _WgpRowProjection:
                 offload._row_store_at(into, value, counter, first, step)
 
     @staticmethod
-    def rows(module, prepared, start, stop):
+    def loop_projection(module):
+        """One moving slice of the output channels, reused for all row chunks of a head group."""
+        from .row_loop_triton import copy_rows_at
+        weight = module.qweight
+        data = weight._data
+        scale = _weight_scale(weight, data.shape[0], data.device)
+        if module.bias is not None or not scale.is_contiguous() or scale.shape[0] != data.shape[0]:
+            return None
+        key = _WgpRowProjection.key(module)
+
+        def stage(counter, width):
+            part = copy_rows_at(data, counter, 0, width, width)
+            scales = copy_rows_at(scale.view(len(data), -1), counter, 0, width, width).view(width, *scale.shape[1:])
+            return lambda prepared, start, stop: _wgp.linear_prepared(prepared.prepared[key], part[start:stop], scales[start:stop], None)
+
+        return stage
+
+    rows_into = True  # rows() writes into a given output (offload.linear_rows(..., out=))
+
+    @staticmethod
+    def rows(module, prepared, start, stop, out=None):
         weight, bias = module.qweight, module.bias
         scale = _weight_scale(weight, weight._data.shape[0], weight._data.device)[start:stop]
         bias = None if bias is None else bias[start:stop].to(prepared.dtype)
@@ -1223,12 +1240,12 @@ class _WgpRowProjection:
             if count > rows:
                 if _chunked_rows.get() and CHUNK_SCRATCH_BYTES:
                     rows = _wgp_gemm_rows(width, prepared.path, CHUNK_SCRATCH_BYTES)
-                out = torch.empty((count, stop), device=prepared.x.device, dtype=prepared.dtype)
+                out = torch.empty((count, stop), device=prepared.x.device, dtype=prepared.dtype) if out is None else out
                 for first in range(0, count, rows):
                     last = min(first + rows, count)
                     _wgp.linear_prepared(prepared.rows(first, last), weight._data, scale, bias, out=out[first:last])
                 return out
-        return _wgp.linear_prepared(prepared, weight._data[start:stop], scale, bias)
+        return _wgp.linear_prepared(prepared, weight._data[start:stop], scale, bias, out=out)
 
     @staticmethod
     def slice_input(prepared, start, stop):  # rows of the input (offload.linear_input_rows); the GEMM may round a few values otherwise for fewer rows
@@ -1236,6 +1253,20 @@ class _WgpRowProjection:
 
 
 _WGP_ROW_PROJECTION = _WgpRowProjection()
+
+
+def rms_modulate_kinds(rows):
+    """{'wgp8'} where WGPKernels make the INT8 prepared inputs of these rows' norm and modulation in one pass (rms_modulate_prepare), else empty."""
+    return {"wgp8"} if _backend == "wgpkernels" and hasattr(_wgp, "rms_modulate_supported") and _wgp.rms_modulate_supported(rows) else set()
+
+
+def rms_modulate_prepare(form, rows, eps, scale, shift, span, first, want_rows):
+    """(the 16-bit rows or None, the prepared input) of form ('wgp8', group, path) for the weightless RMSNorm of rows modulated as
+    shared.kernels.ops.rms_norm_modulate (segment (first + r) // span), bit for bit prepare() of its rows; None for another form."""
+    if form[0] != "wgp8":
+        return None
+    prepared, y = _wgp.rms_modulate_prepare(rows, eps, scale, shift, span, form[1], form[2], first, want_rows)
+    return y, prepared
 COLUMN_INPUT = True  # comparison switch: False keeps the 16-bit input of a linear fed by ranges of columns
 COLUMN_QUANTIZE_IN_PLACE = True  # comparison switch: False quantizes each range with WGPKernels, then copies it into the kept input
 COLUMN_ROWS = 16384  # rows per GEMM of a kept input: the kernels' top tuning bucket (one tile configuration from there on) and a bounded scratch output while they tune
@@ -1288,19 +1319,26 @@ class ColumnInput:
         pieces = [q[max(first, start) - start:min(last, stop) - start] for start, stop, q in self.parts if start < last and stop > first]
         return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
 
-    def append(self, x_list):
+    def loop_columns(self):
+        """Columns writable with a CUDA graph loop counter, in multiples of unit."""
+        return self if self.quantizer is not None and self.loras is None and self.parts is None else None
+
+    def allocate(self, device, dtype):
+        if self.parts is not None:
+            first, stop, _ = self.parts[1]
+            self.parts[1] = (first, stop, torch.empty((stop - first, self.module.in_features), dtype=torch.int8, device=device))
+        elif self.q is None:
+            self.q = torch.empty((self.rows, self.module.in_features), dtype=torch.int8, device=device)
+        self.scale = torch.empty((self.rows, self.module.in_features // self.block), dtype=torch.float32, device=device)
+        self.wide = {(start, stop): torch.empty((stop - start, self.module.in_features), dtype=dtype, device=device) for start, stop in self.wide}
+
+    def append(self, x_list, counter=None, step=0):
         """The next columns, (..., columns) in 16 bits, handed off in x_list."""
         x = x_list[0]
         x_list.clear()
         x = x.reshape(self.rows, -1)
         if self.scale is None:
-            if self.parts is not None:
-                first, stop, _ = self.parts[1]
-                self.parts[1] = (first, stop, torch.empty((stop - first, self.module.in_features), dtype=torch.int8, device=x.device))
-            elif self.q is None:
-                self.q = torch.empty((self.rows, self.module.in_features), dtype=torch.int8, device=x.device)
-            self.scale = torch.empty((self.rows, self.module.in_features // self.block), dtype=torch.float32, device=x.device)
-            self.wide = {(start, stop): x.new_empty((stop - start, self.module.in_features)) for start, stop in self.wide}
+            self.allocate(x.device, x.dtype)
         if self.loras is not None:
             self.loras.append(x)
         if self.carry is not None:  # one quantization per range: fewer kernels than the waiting columns on their own
@@ -1310,14 +1348,18 @@ class ColumnInput:
             first, last = self.done, self.done + ready
             for start, stop, kept in self.parts or [(0, self.rows, self.q)]:  # each part of the kept rows quantized on its own (rows are independent)
                 if self.quantizer is not None:
-                    self.quantizer.quantize_columns(x[start:stop, :ready], kept, self.scale[start:stop], first, self.group, self.block)
+                    self.quantizer.quantize_columns(x[start:stop, :ready], kept, self.scale[start:stop], first, self.group, self.block, counter, step)
                 else:
                     q, scale = _wgp.quantize_blocks(_wgp_aligned(x[start:stop, :ready]), self.group)
                     kept.view(torch.int64)[:, first // 8:last // 8].copy_(q.view(torch.int64))  # by 8 bytes: a third faster than the copy of single bytes
                     self.scale[start:stop, first // 128:last // 128].copy_(scale)
                     del q, scale
             for (start, stop), wide in self.wide.items():
-                wide[:, first:last].copy_(x[start:stop, :ready])
+                if counter is None:
+                    wide[:, first:last].copy_(x[start:stop, :ready])
+                else:
+                    from .row_loop_triton import store_columns_at
+                    store_columns_at(wide, x[start:stop, :ready], counter, first, step)
             self.done = last
         if ready < x.shape[1]:
             self.carry = x[:, ready:].clone()
@@ -1404,11 +1446,12 @@ def _column_short_rows():
     return 32 if _backend == "triton" else _wgp.DECIDE_MAX_ROWS
 
 
-def column_input(module, rows, dtype, device, segments=None, residual=None):
+def column_input(module, rows, dtype, device, segments=None, residual=None, lora_rows=None):
     """A ColumnInput for module's input of `rows` rows in `dtype`, to be read through its linear(), linear_residual() or gated_linear()
     (residual: where the output will be added; segments: gated_linear's), or None when this layer cannot read its input by ranges of
     columns: a backend or weight format whose kernels read the 16-bit input or scale it over the whole row, full precision
-    activations required, a LoRA that is not low rank, or too few rows on the kept path to save memory."""
+    activations required, a LoRA that is not low rank, or too few rows on the kept path to save memory. lora_rows: the rows one of
+    the model's own LoRAs applies to (mmgp offload.InternalLoraRows)."""
     from mmgp import offload
     qtype = getattr(module, "weight_qtype", None)
     if (not COLUMN_INPUT or qtype is None or qtype.name not in ("qint8", "qint8_convrot") or torch.compiler.is_compiling()
@@ -1425,10 +1468,11 @@ def column_input(module, rows, dtype, device, segments=None, residual=None):
             or 4 * sum(stop - start for start, stop, _ in segments or () if stop - start <= _column_short_rows()) > rows):
         return None  # mostly short segments (one per frame): little to keep in INT8
     loras = None
-    if offload.lora_active(module):
+    ranged = lora_rows is not None and lora_rows.stop > lora_rows.start and lora_rows.data(module) is not None
+    if offload.lora_active(module) or ranged:
         if not offload.linear_columns_supported(module):
             return None
-        loras = offload.LoraColumns(module)
+        loras = offload.LoraColumns(module, lora_rows) if ranged else offload.LoraColumns(module)
     # the fused residual linear where the layer's own call would use it: otherwise its output, then the residual update
     fused = residual is not None and loras is None and can_fuse_linear(module, residual) and residual.dtype == dtype and residual.is_contiguous()
     return ColumnInput(module, rows, dtype, segments, loras, fused)
@@ -1641,7 +1685,7 @@ def configure(selection, verbose_level=0, *, resolved=None):
             module._build_hadamard = _regular_hadamard
         if not _kitchen_hip and not module._DISABLE_CUTLASS_INT8:
             capability = torch.cuda.get_device_capability()
-            _sm120_cutlass = capability == (12, 0)
+            _sm120_cutlass = capability in ((12, 0), (12, 1))  # RTX 50 and RTX Spark: Kitchen's sm_120 CUTLASS INT8 runs on both
             _direct_cutlass = _sm120_cutlass or (capability >= (8, 0) and _probe_direct_cutlass())
         _kitchen_triton, _ = triton._probe_triton_backend()
         if _kitchen_triton is not None:
@@ -1659,6 +1703,7 @@ def configure(selection, verbose_level=0, *, resolved=None):
     (offload.register_row_projection if backend == "kitchen" else offload.unregister_row_projection)(_KITCHEN_ROW_PROJECTION)
     (offload.register_row_projection if backend == "wgpkernels" else offload.unregister_row_projection)(_WGP_ROW_PROJECTION)
     cuda_graphs.register_capture_setup(prepare_capture_stream)
+    cuda_graphs.register_weight_cache("_float32_scale", _prepare_graph_scale)
     if backend != previous_backend:
         revision += 1
     label = {"wgpkernels": "WGPKernels", "kitchen": "Comfy Kitchen HIP" if _kitchen_hip else "Comfy Kitchen CUDA", "triton": "Triton",

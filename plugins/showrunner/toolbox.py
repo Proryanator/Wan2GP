@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import difflib
+import hashlib
 import json
 import math
 import re
 import time
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Literal
 
@@ -38,8 +40,8 @@ FULL_DOCUMENT_CHARACTERS = 28000  # what Deepy can read of one call
 SHOT_ROLES = ("cast_shots", "shots_without_cast", "cast_shots_lip_synced", "lip_synced_without_cast", "people_edits", "scene_edits", "pages", "pages_with_cast")  # template_advice's templates for shots
 # How plan and add_shots name what render sends with each shot, beside the prompt format of its model.
 PICTURE_ORDER = ("Write each shot's prompt in the format its template's model has in prompt_guides. reference_pictures: the cast members whose "
-                 "picture render gives each shot, in this order, as reference images (a model that numbers images counts a start or end image "
-                 "first): bind each to its picture in the prompt. A song slice or recorded line render keeps as the shot's soundtrack is no audio "
+                 "picture render gives each shot, in this order, as reference images. Follow the template's rules to link each "
+                 "person to a picture. A song slice or recorded line render keeps as the shot's soundtrack is no audio "
                  "reference: ask for the singer's or speaker's lips moving in sync instead.")
 
 
@@ -107,6 +109,10 @@ class ShowrunnerToolbox:
         plugin.register_deepy_action(self.cast, paths={"images": "read", "master": "read", "voice": "read"}, uses_gpu=False,
                                      summary="Add, update or remove a cast member: name, role, description, reference images, master image, voice description or sample.")
         plugin.register_deepy_action(self.speak, summary="Speak a shot's dialogue lines, each speaker in one voice for the whole production, and record the audio on the lines.")
+        from shared.deepy.tool_settings import HIDDEN_TOOL_IDS
+        if templates.STAGED_TASK not in HIDDEN_TOOL_IDS:  # 3D screenplays stay hidden with Deepy's task
+            plugin.register_deepy_action(self.stage_3d, uses_gpu=False, listed=False,  # its mock-up renderer runs beside Deepy
+                                         summary="A production staged in 3D: stage the shots of its 3D screenplay as mock-up clips, and give each shot the settings that film it.")
         plugin.register_deepy_action(self.render, summary="Generate a take of each listed shot from its document settings, record it and return its media id.")
         plugin.register_deepy_action(self.record_take, paths={"media": "read"}, uses_gpu=False, summary="Record media you made another way as a take of a shot.")
         plugin.register_deepy_action(self.verdict, uses_gpu=False, summary="Record your inspection of a take: ok or not, a short note and the measured values.")
@@ -122,6 +128,8 @@ class ShowrunnerToolbox:
         plugin.register_deepy_action(self.look_at_frame, uses_gpu=False, listed=False, summary="A remake: what the visual inspector sees in one frame of a shot's source, person by person: where, how large, what shows, expression, focus.")
         plugin.register_deepy_action(self.paint_frame, paths={"picture": "read", "references": "read"}, listed=False, summary="A remake: paint one frame of a shot's source with the image editor from what happens to each person in it, or attach your own picture, as that shot's painted frame, and describe the result to verify it.")
         plugin.register_deepy_action(self.check_take, uses_gpu=False, listed=False, summary="A remake: measure a take against its source: cuts moved, dropped or added, black bands at its edges.")
+        plugin.register_deepy_action(self.idea, paths={"picture": "read"}, uses_gpu=False,
+                                     summary="Suggest a change of a shot or a cast member, with a concept picture: nothing changes until the user takes it or drops it.")
         plugin.register_deepy_action(self.log, uses_gpu=False, summary="Add a short line to the director's log the user reads.")
         plugin.register_deepy_action(self.status, uses_gpu=False, summary="Shots by status, takes waiting for a verdict, the latest deliverable (nothing renders in the background: render returns when done).")
 
@@ -185,9 +193,15 @@ class ShowrunnerToolbox:
 
     def _warnings(self, production, shot_ids=None) -> list[str]:
         doc = production.snapshot()
-        remake = [warning for shot in doc["shots"] if shot.get("source_range") and (shot_ids is None or shot["id"] in shot_ids) for warning in remake_groups.prompt_warnings(shot)]
+        catalog = self._catalog(doc)
+        remake = []
+        for shot in doc["shots"]:
+            if shot.get("source_range") and (shot_ids is None or shot["id"] in shot_ids):
+                entry = templates.resolve(catalog, shot["generation"].get("template"))
+                if entry and (formatter := entry.get("edit_prompt")):
+                    remake.extend(formatter.warnings(remake_groups.prompt_input(shot)))
         stale = model.stale_shots(doc, [shot["id"] for shot in doc["shots"] if shot_ids is not None and shot["id"] not in shot_ids])
-        return self._hold_lengths(production, doc, shot_ids) + templates.lint(doc, self._catalog(doc), shot_ids) + remake + stale
+        return self._hold_lengths(production, doc, shot_ids) + templates.lint(doc, catalog, shot_ids) + remake + stale
 
     def _hold_lengths(self, production, doc: dict[str, Any], shot_ids=None) -> list[str]:
         """Every shot plays its whole take, on a length its model really makes, unless the user's settings let Deepy pick any length (`whole_take` says which shots this concerns)."""
@@ -243,25 +257,31 @@ class ShowrunnerToolbox:
 
     def _generation(self, ctx, target, shot: dict[str, Any], final: bool = False) -> dict[str, Any]:
         """A shot's settings as render sends them: the brief's format as a draft or final, media named the caller's way, the cast's pictures as references."""
-        size = self.showrunner.shot_size(target, target.snapshot(), shot, final=final)
+        doc = target.snapshot()
+        size = self.showrunner.shot_size(target, doc, shot, final=final)
         settings = {"template": shot["generation"].get("template", "gen_video"), "resolution": size,
                     **self._resolve_settings(ctx, target, shot["generation"].get("settings", {}))}  # the brief's format unless the shot sets its own
         if shot.get("source_range"):  # a shot made from a video follows its video's shape, whatever an older plan wrote
             settings["resolution"] = size
-        entry = templates.resolve(self._catalog(target.snapshot()), settings["template"])
-        settings.update(templates.planned_length(target.snapshot(), shot, entry))
-        pictures = self._cast_pictures(target.snapshot(), shot)
-        if entry is not None and entry["refs"] and pictures and not settings.get("image_refs") and entry["task"] not in templates.EDIT_TASKS:  # the cast's identity in every shot that shows them; a remake's shot takes its painted frames instead
-            settings["image_refs"] = [ctx.virtualize(str(target.resolve(path))) for path in pictures]
+        if shot.get("staged"):  # staged in 3D: its mock-up clip, references, length and input modes are its staging's, sent as they are
+            return settings
+        entry = templates.resolve(self._catalog(doc), settings["template"])
+        settings.update(templates.planned_length(doc, shot, entry))
+        pictured = []
+        if entry is not None and entry["refs"] and not settings.get("image_refs") and entry["task"] not in templates.EDIT_TASKS:  # a remake's shot takes its painted frames instead
+            pictured = self._pictured_cast(doc, shot)
+            if pictured:
+                settings["image_refs"] = [ctx.virtualize(str(target.resolve(path))) for _, path in pictured]
         if entry is not None and entry["task"] == "edit_image" and entry.get("sized_by_ref") and settings.get("image_refs") and "video_prompt_type" not in settings:
             settings["video_prompt_type"] = "I"  # an illustrated page keeps the production's format: its references bring the cast, not their picture's size
-        if templates.model_speaks(target.snapshot(), shot, entry) and settings.get("prompt"):
-            settings["prompt"] = templates.with_spoken_lines(target.snapshot(), shot, entry, settings["prompt"])
-        lines = self._driving_lines(target.snapshot(), shot, entry)
+        if templates.model_speaks(doc, shot, entry) and settings.get("prompt"):
+            spoken = templates.spoken_settings(doc, shot, entry, settings, [member["id"] for member, _ in pictured])
+            settings.update(self._resolve_settings(ctx, target, spoken))
+        lines = self._driving_lines(doc, shot, entry)
         if lines and not settings.get("audio_guide") and not shot.get("audio_slice"):  # several lines drive the shot one after the other
             paths = [target.resolve(line["audio"]) for line in lines]
             settings["audio_guide"] = ctx.virtualize(str(paths[0] if len(paths) == 1 else media.joined_audio(paths, target.folder / "media" / "slices")))
-        song = target.snapshot()["brief"].get("song")
+        song = doc["brief"].get("song")
         if song and shot.get("audio_slice") and not settings.get("audio_guide") and entry is not None and (entry["audio"] or entry["soundtrack"]):  # a slice is of the song: render cuts it
             settings["audio_guide"] = ctx.virtualize(str(target.resolve(song)))
         if letters := templates.soundtrack_letters(shot, entry, settings):
@@ -332,7 +352,7 @@ class ShowrunnerToolbox:
             raise ValueError(f"{shot['id']} continues {before['id']}, which plays {played} frames: fewer than the {shared} its model shares with the video it continues. "
                              f"Make {before['id']} longer, or let {shot['id']} start on its own.")
         clip = media.video_window(target.resolve(take["path"]), end - shared, shared, fps, target.folder / "media" / "continued")
-        if guide := settings.get("audio_guide"):  # WanGP reads the driving audio from the first shared frame: the shared frames' sound comes first, or the lips run early
+        if (guide := settings.get("audio_guide")) and not templates.model_speaks(doc, shot, entry):  # only driving audio starts at the first shared frame
             folder, lead = target.folder / "media" / "slices", shared / fps
             if song_slice and song_slice[0] >= lead:
                 guide = media.audio_slice(target.resolve(doc["brief"]["song"]), song_slice[0] - lead, song_slice[1], folder)
@@ -394,7 +414,9 @@ class ShowrunnerToolbox:
         and what they will render at as the validator measures it, {size: {shot: seconds}}."""
         problems, batch = [], []
         doc = target.snapshot()
-        for shot in [item for item in doc["shots"] if item["id"] in shot_ids and not item["locked"] and item["generation"].get("template") != templates.DRAWN]:
+        catalog = self._catalog(doc)
+        for shot in [item for item in doc["shots"] if item["id"] in shot_ids and not item["locked"] and item["generation"].get("template") != templates.DRAWN
+                     and (item.get("staged") or not templates.stageable(doc, item, catalog))]:  # a shot still to stage in 3D gets its settings from stage_3d
             if issue := model.song_range_issue(shot):
                 problems.append(issue)
                 continue
@@ -461,9 +483,7 @@ class ShowrunnerToolbox:
             result["cast"] = [{**member, "images": full["images"], "voice": full["voice"], **({"voice_description": full["voice_description"]} if full["voice_description"] else {})}
                               for member, full in zip(result["cast"], doc["cast"])]
             catalog = self._catalog(doc)
-            result["template_advice"] = templates.advice(doc, catalog, self.showrunner.host.settings()["any_shot_length"], self.showrunner.host.prompt_rules())
-            if not doc["shots"] and (guides := self._guides(catalog, [result["template_advice"][key] for key in SHOT_ROLES if key in result["template_advice"]])):
-                result["template_advice"]["prompt_guides"] = guides  # read before the first prompt is written; plan and add_shots repeat them
+            result["template_advice"] = self._template_advice(doc, catalog)
             warnings = templates.lint(doc, catalog) + templates.places_missing(doc, catalog) + model.cut_lines(doc) + model.singing_without_song(doc) + model.song_drift(doc) + model.song_words(doc) + self._length_warning(doc)
             if warnings:
                 result["warnings"] = warnings
@@ -487,7 +507,7 @@ class ShowrunnerToolbox:
                         'section="shot", or the sections "brief", "cast", "style", "timeline", "edit", "log", "bin", "files".'}
             return doc
         if section == "log":
-            return {"revision": doc["revision"], "log": doc["log"][-60:]}
+            return {"revision": doc["revision"], "log": model.conversation_log(doc)[-60:]}
         if section == "shots" and len(json.dumps(doc["shots"], default=str)) > FULL_DOCUMENT_CHARACTERS:
             return {"revision": doc["revision"], "shots": model.summary(doc, sequence)["shots"], "note": 'All the shots in full are too long to read at once: this is one line for each. production(section="shot", shot=id) reads one in full.'}
         return {"revision": doc["revision"], section: doc[section]}
@@ -600,6 +620,14 @@ class ShowrunnerToolbox:
             response["revision"] = target.doc["revision"]
         return response
 
+    def _template_advice(self, doc, catalog, *, changed=False):
+        advice = templates.advice(doc, catalog, self.showrunner.host.settings()["any_shot_length"], self.showrunner.host.prompt_rules())
+        if changed or not doc["shots"] or "spoken_lines" in advice or doc["brief"].get("kind") == "remake":
+            names = [advice[key] for key in SHOT_ROLES if key in advice]
+            if guides := self._guides(catalog, names):
+                advice["prompt_guides"] = guides
+        return advice
+
     def _prompt_guides(self, target, shot_ids: list[str]) -> dict[str, Any]:
         """The prompt format of each model these shots use, and who the reference pictures render gives each shot are: a plain description leaves
         out what such models are trained on (which reference to keep, the lip sync they are asked for)."""
@@ -607,7 +635,7 @@ class ShowrunnerToolbox:
         catalog = self._catalog(doc)
         names, pictures = [], {}
         for shot in doc["shots"]:
-            if shot["id"] not in shot_ids or (entry := templates.shot_entry(doc, shot, catalog)) is None:
+            if shot["id"] not in shot_ids or (entry := templates.shot_entry(doc, shot, catalog)) is None or templates.stageable(doc, shot, catalog):  # a shot staged in 3D: its prompt is its staging's
                 continue
             names.append(templates.entry_name(entry))
             if entry["refs"] and entry["task"] not in templates.EDIT_TASKS and not shot["generation"].get("settings", {}).get("image_refs") and (shown := self._pictured_cast(doc, shot)):
@@ -618,7 +646,13 @@ class ShowrunnerToolbox:
     def _guides(self, catalog: list[dict[str, Any]], names: list[str]) -> dict[str, str]:
         """{template: its model's prompt format} for these templates, those whose model has one."""
         entries = {name: entry for name in dict.fromkeys(names) if (entry := templates.resolve(catalog, name)) is not None and entry["model_type"]}
-        return {name: guide for name, entry in entries.items() if (guide := self.showrunner.host.prompt_guide(entry["model_type"]))}
+        guides = {}
+        for name, entry in entries.items():
+            if entry.get("edit_prompt"):
+                guides[name] = entry["edit_prompt"].guide
+            elif guide := self.showrunner.host.prompt_guide(entry["model_type"]):
+                guides[name] = guide
+        return guides
 
     def update_shot(self, ctx, production: str, shot: str, fields: dict[str, Any], revision: int | None = None) -> dict[str, Any]:
         """fields: any of title, section, intent, camera, cast, dialogue, duration_s, audio_slice, generation (settings are merged; null removes one), status, included, chosen_take,
@@ -708,6 +742,110 @@ class ShowrunnerToolbox:
             self._apply(target, [{"op": "update_cast", "cast": cast_id, "fields": fields}])
         return {"revision": target.doc["revision"], "cast": cast_id}
 
+    def stage_3d(self, ctx, production: str, screenplay: str | dict[str, Any] | None = None, shots: list[str] | None = None) -> dict[str, Any]:
+        """A production whose brief has screenplay_3d: stage its shots in 3D. Every shot of the 3D screenplay (its format: wangp://skills/3d-screenplay) names the shot it stages
+        ("shot": "s3") and becomes that shot's mock-up clip, filmed alone. screenplay: the document as JSON text, kept as the production's screenplay file: change that file
+        (the result names it), then call again without screenplay. Its cast ids are the production's cast ids, whose names, looks, pictures and voice samples come from their cards;
+        anything else in its cast may carry a picture (a file of the production), and a set the cast id of its place as picture. A shot without lines says its shot's dialogue.
+        shots: stage again only these. Each staged shot gets its template, prompt, references and its length on its model's grid (duration_s): render then films it. Returns each
+        shot's warnings about what its camera really shows, and a contact sheet (the start, middle and end of every shot) to look at."""
+        from shared.deepy.video_tools import encode_frames
+        from shared.mesh3d import screenplay as staging
+
+        target = self._production(ctx, production)
+        doc = target.snapshot()
+        catalog = self._catalog(doc)
+        entry = templates.resolve(catalog, templates.effective(doc, catalog).get("staged_shots"))
+        if not doc["brief"]["screenplay_3d"]:
+            raise ValueError("The brief does not ask for a 3D screenplay: only the user turns it on, in the Brief. Tell them, or shoot the shots as they are.")
+        if entry is None:
+            raise ValueError("No template films a 3D mock-up: the user adds one to Deepy's Video From 3D Mockup templates. Tell them.")
+        file, folder = target.folder / "media" / "screenplay.json", target.folder / "media" / "mockups"
+        if screenplay is None and not file.is_file():
+            raise ValueError("The production has no screenplay yet: pass it as screenplay.")
+        try:
+            document = screenplay if isinstance(screenplay, dict) else json.loads(file.read_text(encoding="utf-8") if screenplay is None else screenplay)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"The screenplay is not valid JSON ({error}).") from None
+        if screenplay is not None:  # kept as it was written, faults included: they are fixed in the file
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(screenplay if isinstance(screenplay, str) else json.dumps(screenplay, indent=1, ensure_ascii=False), encoding="utf-8")
+        members, own = {member["id"]: member for member in doc["cast"]}, {shot["id"]: shot for shot in doc["shots"]}
+        staged, ops, unvoiced, sheet = [], [], [], folder / "contact_sheet.png"
+        try:
+            staging.parse(document)  # its errors name the entry
+            names = [str(item.get("shot") or "") for item in document["shots"]]
+            for number, name in enumerate(names, 1):
+                if name not in own or names.count(name) > 1:
+                    raise staging.ScreenplayError(f'shot {number}: "shot" is the id of the shot it stages, each one once ({", ".join(own)}).')
+            if unknown := [name for name in shots or [] if name not in names]:
+                raise ValueError(f"No shot of the screenplay stages {', '.join(unknown)}: it stages {', '.join(names)}.")
+            asked = [name for name in names if not shots or name in shots]
+            self._only_the_fix(ctx, target, asked)
+            locked = [name for name in asked if own[name]["locked"]]
+
+            def media_of(value, where):  # a file of the production, as the document names it
+                path = self._portable(ctx, target, {"image_refs": str(value)})["image_refs"]
+                if not target.resolve(path).is_file():
+                    raise staging.ScreenplayError(f"{where}: {value!r} is not a file of the production.")
+                return path
+            extras = {item["id"]: tuple(media_of(item[key], f"cast {item['id']} {key}") if item.get(key) else "" for key in ("picture", "voice")) for item in document["cast"] if item["id"] not in members}
+            places = {name: (scene or {}).get("picture") for name, scene in (document.get("sets") or {}).items()}  # a set's picture: the cast id of its place, or a file
+            set_files = {name: media_of(value, f"set {name} picture") for name, value in places.items() if value and value not in members}
+            limits, brief, play_doc = entry["mockup_guide"], doc["brief"], copy.deepcopy(document)
+            look = doc["style"]["look"] or ", ".join(filter(None, [*brief["style_tags"], brief["style"]]))
+            for key, value in (("title", doc["title"]), ("style", look), ("language", templates.LANGUAGE_NAMES.get(str(brief["language"])[:2].lower()))):  # what the screenplay leaves out is the production's
+                play_doc[key] = play_doc.get(key) or value
+            play_doc["size"] = model.mockup_size(model.resolution(brief))
+            for item in play_doc["cast"]:
+                if member := members.get(item["id"]):  # named and described as on its card
+                    item["name"], item["look"] = item.get("name") or member["name"], item.get("look") or member["description"]
+            for item, name in zip(play_doc["shots"], names):
+                item["new_part"] = True  # a shot is filmed alone: one mock-up clip, one take
+                item["lines"] = item.get("lines") or [{"who": speaker["id"], "say": line["line"], "tone": str(line.get("note") or "")} for line in own[name]["dialogue"]
+                                                      if (speaker := model.speaker(doc, line["speaker"])) and speaker["id"] in item["start"]]  # who is on its stage says their lines
+            play = staging.parse(play_doc, fps=entry["take_frames"][2])
+            parts = staging.plan_parts(play, limits["max_frames"], limits["frame_step"], limits["frame_offset"], limits["min_frames"])
+            wanted = {number for number, name in enumerate(names, 1) if name in asked and name not in locked}
+            for number, part, frames in staging.stage(play, parts, only_parts=wanted, progress=lambda done, total: ctx.progress(done, total, "Staging the shots in 3D")):
+                if frames is None:
+                    continue
+                if ctx.cancelled():
+                    break
+                shot, mine = part[0], own[names[number - 1]]
+                for who, figure in play.cast.items():  # the picture render would give this shot, and the voice sample
+                    figure.picture, figure.voice = (self._picture(members[who], mine) or "", members[who]["voice"] or "") if who in members else extras[who]
+                place = places.get(shot.set)
+                play.sets[shot.set]["picture"] = self._picture(members[place], mine) or "" if place in members else set_files.get(shot.set, "")
+                key = hashlib.sha1(json.dumps([{**play_doc, "shots": play_doc["shots"][:number]}, limits, play.fps], sort_keys=True).encode("utf-8")).hexdigest()[:10]
+                clip = folder / f"{mine['id']}-{key}.mp4"
+                if not clip.is_file():  # the same screenplay up to this shot gives the same clip
+                    encode_frames(frames, str(clip.with_name(f"{clip.stem}-part.mp4")), play.fps)
+                    clip.with_name(f"{clip.stem}-part.mp4").replace(clip)
+                task = self.showrunner.host.mockup_task(entry["model_type"], staging.part_brief(play, part, limits["max_pictures"], limits["max_voices"]))
+                unvoiced += [play.cast[line["who"]].name for line in shot.lines if not play.cast[line["who"]].voice]
+                unsaid = list(dict.fromkeys(line["speaker"] for line in mine["dialogue"] if all((model.speaker(doc, line["speaker"]) or {}).get("id") != said["who"] for said in shot.lines)))
+                warnings = shot.notes["warnings"] + ([f"the lines of {', '.join(unsaid)} are not said in it: only who is in its start speaks."] if unsaid else [])
+                length = round(shot.frames / play.fps, 3)
+                settings = {"prompt": task["prompt"], "video_guide": target.rel(clip), "video_length": shot.frames, "video_prompt_type": task["video_prompt_type"], "audio_prompt_type": task["audio_prompt_type"],
+                            "image_refs": task["image_refs"] or None, **dict(zip_longest(("audio_guide", "audio_guide2", "audio_guide3"), task["audio_guides"][:3])), "image_start": None, "image_end": None}
+                ops.append({"op": "update_shot", "shot": mine["id"], "fields": {"generation": {"template": templates.entry_name(entry), "settings": settings}, "duration_s": length, "staged": True,
+                                                                                "continues": False, "start_from": None, "end_on": None}})  # it starts and ends on a cut
+                staged.append({"shot": mine["id"], "duration_s": length, **({"warnings": warnings} if warnings else {})})
+            if staged:
+                self._apply(target, ops)
+                staging.contact_sheet(play, parts).save(sheet)
+        except staging.ScreenplayError as error:
+            raise ValueError(f"{error} The screenplay is in {ctx.virtualize(str(file))}: fix it there, then call stage_3d again without screenplay.") from None
+        problems, renders = self._validate(ctx, target, [item["shot"] for item in staged])
+        speakers = list(dict.fromkeys(unvoiced))
+        return {"revision": target.doc["revision"], "screenplay": ctx.virtualize(str(file)), "staged": staged, **({"contact_sheet": ctx.virtualize(str(sheet))} if staged else {}),
+                **({"left_locked": locked} if locked else {}), **({"warnings": problems} if problems else {}), **({"renders": renders} if renders else {}),
+                **({"no_voice_sample": f"{', '.join(speakers)}: no voice sample on their card, so their lines get a voice the model invents, another one in each shot. Give each a voice sample "
+                                       "(cast voice=...), then stage their shots again."} if speakers else {}),
+                "next": "Fix what the shots' warnings name in the screenplay's file, then stage those shots again (shots=[...], without screenplay)." if any("warnings" in item for item in staged)
+                        else "render the staged shots."}
+
     def render(self, ctx, production: str, shots: list[str], new_seed: bool | int = False, final: bool = False) -> dict[str, Any]:
         """Generate one take per listed shot, in order, from the shot's generation (template + settings), and record it. Returns each take's media id
         to inspect; record a verdict afterwards. new_seed: true draws a new seed instead of the settings' one; a number is the seed to use.
@@ -749,6 +887,8 @@ class ShowrunnerToolbox:
         shot = model.find(target.snapshot()["shots"], shot_id, "shot")
         if shot["locked"] and by == "deepy":
             return {"shot": shot_id, "error": "locked by the user"}
+        if shot.get("prompt_stale") and by == "deepy" and shot.get("staged"):
+            return {"shot": shot_id, "error": f"the user changed this shot (what happens in it, its motion, cast, lines or length) after it was staged in 3D: bring its shot of the screenplay up to date, stage it again (stage_3d shots=[\"{shot_id}\"]), then render it"}
         if shot.get("prompt_stale") and by == "deepy":
             return {"shot": shot_id, "error": "the user changed what happens in this shot (its intent, camera or cast) after its prompt was written: write its prompt again from the shot as it is now (update_shot prompt), keeping the user's changes, then render it"}
         approved = (kept := model.chosen_take(shot)) and (kept.get("verdict") or {}).get("by") == "user" and kept["verdict"].get("ok") \
@@ -760,11 +900,16 @@ class ShowrunnerToolbox:
         doc = target.snapshot()
         catalog = self._catalog(doc)
         entry = templates.resolve(catalog, shot["generation"].get("template", "gen_video"))
+        if not shot.get("staged") and by == "deepy" and templates.stageable(doc, shot, catalog):
+            return {"shot": shot_id, "error": "the brief asks for a 3D screenplay and this shot is not staged: give it its shot in the screenplay and call stage_3d, then render it"}
+        if not shot.get("staged") and entry is not None and entry["task"] == templates.STAGED_TASK:
+            return {"shot": shot_id, "error": "this shot is filmed from its 3D mock-up and has none yet: Shoot has the showrunner stage it, or choose another model for it"}
         if shot.get("source_range") and ((entry or {}).get("video_edit") or {}).get("input") == "painted_frames" and not shot["cast"] and all(item["path"] == item["source"] for item in shot.get("painted_frames") or []):
             return self._keep_source(ctx, target, shot, doc, by)
         if shot.get("source_range") and (entry or {}).get("video_edit") and len(group := remake_groups.group_of(self._render_groups(doc, entry, requested or [shot_id]), shot_id)) > 1:
             return self._render_group(ctx, target, group, shot_id, new_seed, index, total, by, final, requested, entry)
-        if templates.model_speaks(doc, shot, entry) and (shot.get("trim") or [0.0, None])[1] is not None and shot.get("updated_by") != "user":  # a trim made for a recorded line would cut what the model says
+        model_speaks = templates.model_speaks(doc, shot, entry)
+        if model_speaks and (shot.get("trim") or [0.0, None])[1] is not None and shot.get("updated_by") != "user":  # a trim made for a recorded line would cut what the model says
             target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"trim": [0.0, None]}}], by="system", record=False)
             shot = model.find(target.snapshot()["shots"], shot_id, "shot")
         recorded = model.spoken_lines(doc, shot)
@@ -778,17 +923,17 @@ class ShowrunnerToolbox:
                 return {"shot": shot_id, "error": "its lines could not be spoken (" + "; ".join(errors) + "): fix the speakers' voices, then render it"}
             shot = model.find(target.snapshot()["shots"], shot_id, "shot")
         settings, base_loras = self._generation_with_loras(ctx, target, shot, final)
-        if shot.get("source_range") and (entry or {}).get("video_edit") and settings.get("multi_prompts_gen_type") != "PW":  # one window: its prompt in the template's window format, as a group's
+        if shot.get("source_range") and (entry or {}).get("edit_prompt") and settings.get("multi_prompts_gen_type") != "PW":  # one window: its prompt in the template's window format, as a group's
             try:
-                settings["prompt"] = remake_groups.joined_prompt([shot], doc["remake"]["fps"], swap=entry["video_edit"].get("kind") == "swap")
+                settings["prompt"] = entry["edit_prompt"].join([remake_groups.prompt_input(shot)], doc["remake"]["fps"])
             except ValueError as error:
                 return {"shot": shot_id, "error": str(error)}
         tier = "draft" if doc["brief"].get("draft_resolution") and not final else "final"
         follows = model.chosen_take(shot) if final and not new_seed else None
         if follows is not None and follows.get("kind", "video") == "video" and (seed := media.generation_seed(target.resolve(follows["path"]))) is not None:
             settings["seed"] = seed  # the take you approved at its draft size
-        song_slice = self._slice_song(ctx, target, doc, shot, settings)
-        if not song_slice and not shot.get("audio_slice") and settings.get("audio_guide") and shot.get("duration_s"):  # an independent recording sets its shot's length
+        song_slice = None if model_speaks else self._slice_song(ctx, target, doc, shot, settings)
+        if not model_speaks and not song_slice and not shot.get("audio_slice") and settings.get("audio_guide") and shot.get("duration_s"):  # only an independent recording sets its shot's length
             guide = ctx.resolve(settings["audio_guide"])
             if (part := shot.get("audio_part")) and (shot["generation"].get("settings") or {}).get("audio_guide"):  # a part of a split shot: its seconds of the shot's audio
                 end_s = float(part[1]) if part[1] is not None else media.probe(guide)["duration_s"]
@@ -847,7 +992,7 @@ class ShowrunnerToolbox:
                 if (facts["duration_s"] or 0.0) < planned - 1.5 / float(facts["fps"]):  # its model's frame grid gave fewer frames than asked: said, not hidden
                     short = f"{shot_id} came out {facts['duration_s']:.2f} s long without the frames it shares with the shot before it, shorter than its {planned:g} s: its end is cut short in the edit."
             take = self.showrunner.add_take(target.id, shot_id, path, by=by, settings=self._real_paths(ctx, used), media_id=entry.get("media_id") if by == "deepy" and not shared else None, gpu_s=generated,
-                                            base_loras=base_loras, tier=tier, links=links, choose=not approved)
+                                            base_loras=base_loras, tier=tier, links=links, choose=not approved, voice_references=model_speaks and bool(settings.get("audio_guide")))
             if approved:  # beside the approved take, which keeps the shot approved
                 target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "approved"}}], by="system", record=False)
         except Exception as error:  # the media exists: report it with the shot and render the next shots
@@ -877,9 +1022,9 @@ class ShowrunnerToolbox:
     def _render_groups(doc: dict[str, Any], entry: dict[str, Any], wanted: list[str] | tuple[str, ...] | None = None) -> list[list[dict[str, Any]]]:
         """The renders of a remake's shots asked for (remake_groups.plan): the brief's lengths in frames, up to the model's largest window (Auto: all of it)."""
         fps, brief = doc["remake"]["fps"], doc["brief"]
-        minimum = round(float(brief["render_min_s"] or 0.0) * fps) if brief["group_renders"] else 0  # Group rendering off on the Board: every shot alone
+        minimum = round(float(brief["render_min_s"] or 0.0) * fps) if brief["group_renders"] and entry.get("edit_prompt") else 0
         largest = entry["window_max"] or entry["longest_frames"]
-        return remake_groups.plan(doc, minimum, min(round(float(brief["render_max_s"]) * fps), largest) if brief["render_max_s"] else largest, wanted)
+        return remake_groups.plan(doc, minimum, min(round(float(brief["render_max_s"]) * fps), largest) if brief["render_max_s"] else largest, entry["video_edit"], wanted)
 
     def _render_group(self, ctx, target, group: list[dict[str, Any]], shot_id: str, new_seed: bool | int, index: int, total: int, by: str, final: bool, requested,
                       entry: dict[str, Any]) -> dict[str, Any]:
@@ -892,7 +1037,7 @@ class ShowrunnerToolbox:
         if missing := [shot["id"] for shot in changed if not shot.get("painted_frames")]:
             return {"shot": shot_id, "error": f"{shot_id} renders together with {together}: paint a frame of {', '.join(missing)} first"}
         try:
-            prompt = remake_groups.joined_prompt(group, fps, swap=entry["video_edit"].get("kind") == "swap")
+            prompt = entry["edit_prompt"].join([remake_groups.prompt_input(shot) for shot in group], fps)
         except ValueError as error:
             return {"shot": shot_id, "error": f"{shot_id} renders together with {together}: {error}"}
         lead = model.find(doc["shots"], shot_id, "shot")
@@ -1066,13 +1211,16 @@ class ShowrunnerToolbox:
         return str(ctx.resolve(entries[0]["path"])), entries[0].get("media_id")
 
     @staticmethod
-    def _pictured_cast(doc: dict[str, Any], shot: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
-        """Each cast member the shot shows with one picture of them: the look worn in the shot's sequence, else the master, else the first picture."""
+    def _picture(member: dict[str, Any], shot: dict[str, Any]) -> str | None:
+        """One picture of a cast member for a shot: the look worn in the shot's sequence, else the master, else the first picture."""
+        look = model.look_for(member, shot)
+        return look["master"] if look else member.get("master") or (member.get("images") or [None])[0]
+
+    @classmethod
+    def _pictured_cast(cls, doc: dict[str, Any], shot: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
+        """Each cast member the shot shows with one picture of them (_picture)."""
         members = {member["id"]: member for member in doc["cast"]}
-        def picture(member):
-            look = model.look_for(member, shot)
-            return look["master"] if look else member.get("master") or (member.get("images") or [None])[0]
-        return [(members[cast_id], path) for cast_id in shot.get("cast") or [] if cast_id in members and (path := picture(members[cast_id]))]
+        return [(members[cast_id], path) for cast_id in shot.get("cast") or [] if cast_id in members and (path := cls._picture(members[cast_id], shot))]
 
     @classmethod
     def _cast_pictures(cls, doc: dict[str, Any], shot: dict[str, Any]) -> list[str]:
@@ -1189,8 +1337,9 @@ class ShowrunnerToolbox:
 
     def edit(self, ctx, production: str, audio_mode: Literal["song", "clips", "mix"] | None = None, song: str | None = None, song_start_s: float | None = None,
              tracks: list[dict[str, Any]] | None = None, subtitles: list[dict[str, Any]] | None = None, overlays: list[dict[str, Any]] | None = None, level_voices: bool | None = None, voices_from_model: bool | None = None,
-             song_subtitles: bool | None = None) -> dict[str, Any]:
-        """Set the edit's sound, subtitles and text. song_subtitles: only when the user asks, the lyrics of a cut that plays the song as a subtitle track (off by default: a music
+             song_subtitles: bool | None = None, frame: str | None = None) -> dict[str, Any]:
+        """Set the edit's sound, subtitles, text and shape. frame: only when the user asks, the shape the export is cropped to from the middle of the
+        picture (2.39:1 for a cinema look, 4:5, 9:16...; "" keeps the shots' own), without shooting anything again. song_subtitles: only when the user asks, the lyrics of a cut that plays the song as a subtitle track (off by default: a music
         video carries no subtitles). voices_from_model: only when the user asks in words, switches the brief's Voices: true, the video model says the lines with nothing recorded first; false, they are recorded first again. level_voices: when the user asks, brings the shots whose lines their video model says to one level in the export (with the brief's Voices on the video model). audio_mode: song (the production's song alone), clips (each take's own sound: dialogue, effects) or
         mix (both). song: a song you made (media id or path) becomes the production's song, analysed for bars and sections. tracks:
         [{media, start_s, gain_db, in_s, out_s, fade_in_s, fade_out_s}] narration, voice-over or score laid over the edit, replacing the current tracks (a score under speech sits
@@ -1206,7 +1355,7 @@ class ShowrunnerToolbox:
                 raise ValueError("A music video's words follow its song and an illustrated story's its narrator, so the video model cannot say them here: tell the user.")
             if templates.voicing_template(target.snapshot(), self._catalog(target.snapshot()), False) is None:
                 raise ValueError("None of the user's video templates can say lines, so they stay recorded first: tell the user.")
-        fields = {key: value for key, value in {"audio_mode": audio_mode, "song_start_s": song_start_s, "level_voices": level_voices, "song_subtitles": song_subtitles}.items() if value is not None}
+        fields = {key: value for key, value in {"audio_mode": audio_mode, "song_start_s": song_start_s, "level_voices": level_voices, "song_subtitles": song_subtitles, "frame": frame}.items() if value is not None}
         if tracks is not None:
             fields["audio_tracks"] = [self._track(ctx, target, track) for track in tracks]
         if subtitles is not None:
@@ -1234,8 +1383,9 @@ class ShowrunnerToolbox:
         voices = {}
         if voices_from_model is not None:
             target.apply([{"op": "log", "text": "Voices: the video model now says the lines, with nothing recorded first." if voices_from_model else "Voices: the lines are recorded first again.", "shot": None}], by="deepy", record=False)
-            state, catalog = target.snapshot(), self._catalog(target.snapshot())
-            voices = {"voices_from_model": voices_from_model, "template_advice": templates.advice(state, catalog, self.showrunner.host.settings()["any_shot_length"]), "warnings": templates.lint(state, catalog),
+            state = target.snapshot()
+            catalog = self._catalog(state)
+            voices = {"voices_from_model": voices_from_model, "template_advice": self._template_advice(state, catalog, changed=True), "warnings": templates.lint(state, catalog),
                       "tell_the_user": ("You switched the Brief's Voices to the video model: a voice can change from shot to shot, and a shot already shot needs a new take to change." if voices_from_model
                                         else "You switched the Brief's Voices back to recordings: a shot already shot needs a new take to change.")}
         doc = self._usable(ctx, target, target.snapshot())
@@ -1347,7 +1497,7 @@ class ShowrunnerToolbox:
         findings = review.word_findings(lines, measured, words, places, audio) + review.subtitle_findings(media.subtitle_cues(path), words, places) + review.voice_findings(state, places, host.voice_pitch, resolve)
         ctx.progress(text="Checking the sound and the picture")
         catalog = self._catalog(state)
-        moving = {shot["id"] for shot in state["shots"] if (entry := templates.resolve(catalog, shot["generation"].get("template"))) and entry["task"] in templates.VIDEO_TASKS}
+        moving = {shot["id"] for shot in state["shots"] if (entry := templates.resolve(catalog, shot["generation"].get("template"))) and entry["task"] in templates.MOVING_TASKS}
         talking = {shot["id"] for shot in state["shots"] if any(line.get("line") for line in shot.get("dialogue") or [])}
         findings += review.sound_findings(audio, places, talking, assemble.delivery(path).get("silent_from_s"), total) + review.picture_findings(path, places, moving)
         findings += [review.finding("place", "check", None, [], text) for text in templates.places_missing(state, catalog)]
@@ -1463,7 +1613,7 @@ class ShowrunnerToolbox:
         source_name = ctx.virtualize(str(source))
         seen = self._look_at_shots(ctx, target, source_name, created, [group["own"] for group in groups], rate)
         return {"revision": target.doc["revision"], "source": source_name, "fps": rate, "frames": detected["frames"], "cuts": chosen, "canvas": canvas, "template": template,
-                "needs": {"painted_frames": edit.get("input") == "painted_frames", "references": entry["refs"] and edit.get("input") != "painted_frames", "mask": entry["needs_mask"], "max_images": edit.get("max_images")},
+                "needs": {"painted_frames": edit.get("input") == "painted_frames", "references": entry["refs"] and edit.get("input") != "painted_frames", "mask": entry["needs_mask"], "max_images_per_window": edit.get("max_images_per_window")},
                 "shots": [{"shot": shot_id, "source_range": item["source_range"], "windows": group["windows"], "seen": seen.get(shot_id)} for shot_id, item, group in zip(created, shots, groups)]}
 
     def _look_at_shots(self, ctx, target, source: str, shots: list[str], owns: list[list[int]], fps: float) -> dict[str, str]:
@@ -1661,7 +1811,7 @@ class ShowrunnerToolbox:
         """A remake: a frame of the shot's source, numbered as in the source, changed by the image editor. When people are replaced: look_at_frame first, then `people`, one entry per person it listed: who (the woman), where (the
         inspector's words for them), becomes (a cast member's name, or null for someone who stays as they are); for someone replaced, `who` names them by their clothes and place in this frame only, never
         their hair, face or glasses, which the painter would keep; clothes: the cast member's own outfit from their sheet, or `frame` when the brief keeps the
-        person's costume (a Frame Painter trained on swaps, such as Viggle Image Swap, always takes the sheet's outfit and no `instruction`: give the card that costume). `instruction` then adds what is special in this frame. For any other change: `instruction`, with `references`. Or
+        person's costume (a Frame Painter trained on swaps always takes the sheet's outfit and no `instruction`: give the card that costume). `instruction` then adds what is special in this frame. For any other change: `instruction`, with `references`. Or
         your own finished `picture`, or the source frame as it is (`unchanged`, for a camera setup the change does not touch, to hold it in the shot). It becomes one of the shot's painted frames, in source order; painting the same
         frame again replaces it, and each try draws differently; `replaces`: another painted frame of the shot that this one takes the place of. pin: the take passes through that picture at that moment (all frames of a shot are pinned or none); keep it on when people are replaced. Returns the source frame and the picture; when people are
         replaced `before` and `after`, what the inspector sees in each, `faults` measured from them, and `verify`; otherwise `comparison`: read them before you go on."""
@@ -1674,7 +1824,7 @@ class ShowrunnerToolbox:
                              f" (a shot under {2 * CUT_GAP + 1} frames has none: it takes the look of the shots it renders with). Nothing was painted.")
         catalog = self._catalog(doc)
         entry = templates.resolve(catalog, item["generation"].get("template"))
-        limit = ((entry or {}).get("video_edit") or {}).get("max_images") or 4
+        limit = self._painted_limit(entry, item)
         dropped = {int(frame), *([int(replaces)] if replaces is not None else [])}
         kept = [painted for painted in item.get("painted_frames") or [] if painted["frame"] not in dropped]
         if close := [painted["frame"] for painted in kept if abs(painted["frame"] - int(frame)) < FRAME_GAP]:  # upstream: two pictures of nearly one framing snap the render between them
@@ -1749,6 +1899,13 @@ class ShowrunnerToolbox:
         start, stop = item["source_range"]
         return start + CUT_GAP if start else start, stop - CUT_GAP - 1 if stop < doc["remake"]["frames"] else stop - 1
 
+    @staticmethod
+    def _painted_limit(entry, shot) -> int:
+        """The painted frames a shot takes: what its model takes in one window, for each window a long take renders in."""
+        settings, (start, stop) = shot["generation"]["settings"], shot["source_range"]
+        more = math.ceil((stop - start - settings["sliding_window_size"]) / (settings["sliding_window_size"] - settings["sliding_window_overlap"])) if settings.get("multi_prompts_gen_type") == "PW" else 0
+        return (((entry or {}).get("video_edit") or {}).get("max_images_per_window") or 4) * (1 + max(0, more))
+
     def _record_painted(self, target, shot: str, frame: int, picture, source_frame, dropped: set[int], limit: int, pin: bool, by: str = "deepy") -> list[dict[str, Any]]:
         """A picture as the shot's painted frame `frame`, in source order with those not `dropped`, the shot's pictures and pins following them. Read again before writing: what
         another call recorded while this one painted stays. Returns the shot's painted frames."""
@@ -1775,7 +1932,7 @@ class ShowrunnerToolbox:
         if not first <= frame <= last:
             raise ValueError(f"Frame {frame} is too close to a cut, where the render takes the other shot's look: pick a frame of {shot} from {first} to {last}.")
         entry = templates.resolve(self._catalog(doc), item["generation"].get("template"))
-        limit = ((entry or {}).get("video_edit") or {}).get("max_images") or 4
+        limit = self._painted_limit(entry, item)
         painted = item.get("painted_frames") or []
         dropped = {frame, *(value["frame"] for value in painted if abs(value["frame"] - frame) < FRAME_GAP)}
         if len([value for value in painted if value["frame"] not in dropped]) >= limit:
@@ -1819,6 +1976,17 @@ class ShowrunnerToolbox:
                                        own_end=None if trim[1] is None else round(float(trim[1]) * fps), known_cuts=known, fps=None)
         result["cut_faults"] = [{**fault, "means": CUT_FAULTS[fault["fault"]]} for fault in result["cut_faults"]]
         return {"shot": shot, "take": recorded["id"], **result}
+
+    def idea(self, ctx, production: str, text: str, shot: str | None = None, cast_id: str | None = None, picture: str | None = None) -> dict[str, Any]:
+        """Suggest a change of one shot or one cast member without making it, when the user asks for ideas, options or suggestions: the user sees it
+        beside the shot or on the member's card, and takes it (Use this) or drops it. text: the shot's new 'what happens', or the member's new
+        description, in a sentence or two; picture: a concept image you made for it (media id or path), which becomes the shot's start picture or
+        a reference, or the member's master picture. Record each idea with its own call."""
+        target = self._production(ctx, production)
+        if bool(shot) == bool(cast_id):
+            raise ValueError("Name one shot, or one cast_id.")
+        result = self._apply(target, [{"op": "idea", "shot": shot, "cast": cast_id, "text": text, "picture": target.adopt(ctx.resolve(picture)) if picture else None}])
+        return {"revision": target.doc["revision"], "idea": result[0]["idea"]}
 
     def log(self, ctx, production: str, text: str, shot: str | None = None) -> dict[str, Any]:
         target = self._production(ctx, production)

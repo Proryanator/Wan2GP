@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -17,6 +20,7 @@ from shared.utils.config_store import config_lock, read_config
 DEEPY_ENABLED_KEY = "deepy_enabled"
 DEEPY_TYPE_KEY = "deepy_type"
 DEEPY_VRAM_MODE_KEY = "deepy_vram_mode"
+DEEPY_RESERVED_RAM_KEY = "deepy_reserved_ram"  # Deepy's language model kept in reserved RAM (off / base / experts): it comes back to VRAM at full speed after other models ran
 DEEPY_VOICE_LANGUAGE_KEY = "deepy_voice_language"
 DEEPY_MODEL_SPEED_KEY = "deepy_model_speed"
 DEEPY_MODEL_SIZE_KEY = "deepy_model_size"
@@ -33,11 +37,13 @@ DEEPY_TOOL_GEN_3D_KEY = "deepy_tool_gen_3d"
 DEEPY_TOOL_TEXTURE_3D_KEY = "deepy_tool_texture_3d"
 DEEPY_TOOL_SWAP_VIDEO_KEY = "deepy_tool_swap_video"
 DEEPY_TOOL_EDIT_VIDEO_KEY = "deepy_tool_edit_video"
+DEEPY_TOOL_GEN_VIDEO_FROM_MOCKUP_KEY = "deepy_tool_gen_video_from_mockup"
 DEEPY_CONTEXT_TOKENS_KEY = "deepy_context_tokens"
 DEEPY_KV_CACHE_QUANTIZATION_KEY = "deepy_kv_cache_quantization"
 DEEPY_KEPT_KV_CACHES_KEY = "deepy_kept_kv_caches"
 DEEPY_FAST_CONTEXT_READING_KEY = "deepy_fast_context_reading"  # local Qwen with a quantized KV cache: contexts are read through dense FP16 keys and values (faster, more VRAM while reading)
 DEEPY_ROUTE_TAIL_SKIP_KEY = "deepy_route_tail_skip"  # Qwen3.8 Flash-Next: low-ranked experts missing from VRAM are left out of decoding (faster, slightly less precise)
+DEEPY_QWEN38_UNCENSORED_KEY = "deepy_qwen38_uncensored"  # Bonsai 2.5 and Loyal, independent of Qwen4
 DEEPY_QWEN4_UNCENSORED_KEY = "deepy_qwen4_uncensored"  # Qwen4-35B-A3B: the refusal edit applied at load (qwen4_exp.Qwen4RefusalEdit; about 3 % slower)
 DEEPY_FAST_CPU_EXPERTS_KEY = "deepy_fast_cpu_experts"  # Qwen3.8 Flash-Next and Qwen4: the experts out of VRAM computed by the CPU with 8-bit activations (faster; text depends on the placement)
 DEEPY_LOOP_CONTRAST_KEY = "deepy_loop_contrast"  # Inkling 2 Mini: loop contrastive decoding (the loop's last pass extrapolated away from its first; no extra work)
@@ -84,6 +90,11 @@ DEEPY_TEMPLATE_CONFIG_MIGRATIONS = {
 DEEPY_VRAM_MODE_UNLOAD = "unload"
 DEEPY_VRAM_MODE_ALWAYS_LOADED = "always_loaded"
 DEEPY_VRAM_MODE_UNLOAD_ON_REQUEST = "unload_on_request"
+DEEPY_RESERVED_RAM_OFF = "off"
+DEEPY_RESERVED_RAM_BASE = "base"  # its weights out of the expert banks
+DEEPY_RESERVED_RAM_EXPERTS = "experts"  # its expert banks too
+DEEPY_RESERVED_RAM_HOT = "hot"  # copies of its most used experts: as many as VRAM could hold, or "hot:<GB>"
+DEEPY_RESERVED_RAM_HOT_GB = (4, 8, 16)
 DEEPY_TYPE_ZERO = "zero"
 DEEPY_TYPE_PRIME = "prime"
 DEEPY_TYPE_DISABLED = "disabled"
@@ -106,6 +117,7 @@ DEEPY_DEFAULT_GEN_3D = "TRELLIS.2 + SUPRA-Tex PBR 4B + 2.1B"
 DEEPY_DEFAULT_TEXTURE_3D = "SUPRA-Tex"
 DEEPY_DEFAULT_SWAP_VIDEO = "Viggle Remake Swap"
 DEEPY_DEFAULT_EDIT_VIDEO = "Viggle Remake Edit"
+DEEPY_DEFAULT_GEN_VIDEO_FROM_MOCKUP = "MiniMax H3 Ref2VA Pruned PDD 8 Steps"
 DEEPY_CONTEXT_TOKENS_MIN = 20480  # Deepy Zero's system prompt and tools alone take about 12k tokens
 DEEPY_CONTEXT_TOKENS_MAX = 256000
 DEEPY_CONTEXT_TOKENS_DEFAULT = 20480
@@ -132,6 +144,8 @@ PYTHON_APPS_KEY = "python_apps"  # shared config group of App Development (Advan
 PYTHON_APPS_LEVELS = ("off", "apps", "plugins")
 DEEPY_WEB_SEARCH_KEY = "deepy_web_search"
 DEEPY_WEB_SEARCH_DEFAULT = "disabled"
+DEEPY_SHARED_MEMORY_KEY = "deepy_shared_memory"  # Prime's notes kept across sessions (@memory); each session's own notes are always on
+DEEPY_SHARED_MEMORY_DEFAULT = "disabled"
 DEEPY_ADVANCED_TRANSCRIPTION_KEY = "deepy_advanced_transcription"  # the transcription model of Prime's advanced_transcription toolbox action, or disabled
 DEEPY_ADVANCED_TRANSCRIPTION_DEFAULT = "disabled"
 DEEPY_ADVANCED_TRANSCRIPTION_CHOICES = [
@@ -155,11 +169,11 @@ DEEPY_SESSION_GALLERY_MEDIA_MODE_DEFAULT = "link"
 DEEPY_MULTI_SESSION_DISABLED = "disabled"
 DEEPY_MULTI_SESSION_SELECTABLE = "selectable"
 DEEPY_MULTI_SESSION_DEDICATED = "dedicated"
-DEEPY_MULTI_SESSION_DEFAULT = DEEPY_MULTI_SESSION_DISABLED
+DEEPY_MULTI_SESSION_DEFAULT = DEEPY_MULTI_SESSION_SELECTABLE
 DEEPY_MULTI_SESSION_CHOICES = [
-    ("Disabled", DEEPY_MULTI_SESSION_DISABLED),
-    ("Multisessions with dedicated Workspace", DEEPY_MULTI_SESSION_DEDICATED),
     ("Multisessions with selectable Workspace", DEEPY_MULTI_SESSION_SELECTABLE),
+    ("Multisessions with dedicated Workspace", DEEPY_MULTI_SESSION_DEDICATED),
+    ("Disabled", DEEPY_MULTI_SESSION_DISABLED),
 ]
 DEEPY_CONFIG_FILENAME = "wgp_config.json"
 
@@ -175,11 +189,11 @@ _DEEPY_QWEN_KV_CACHE_SPECS = {
     ENHANCER_QWEN35_9B: {"num_kv_cache_layers": 8, "num_key_value_heads": 4, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
     ENHANCER_QWEN38_27B: {"num_kv_cache_layers": 16, "num_key_value_heads": 4, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
     ENHANCER_QWEN38_9B: {"num_kv_cache_layers": 8, "num_key_value_heads": 4, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
-    ENHANCER_QWEN38_FLASH_NEXT: {"num_kv_cache_layers": 12, "num_key_value_heads": 2, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
+    ENHANCER_QWEN38_FLASH_NEXT: {"num_kv_cache_layers": 12, "num_key_value_heads": 2, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256, "row_rings": True},
     # its 8 full-attention passes are paged; its 40 sliding-window passes keep 1,056 positions each whatever the context (fixed_bytes, BF16)
     ENHANCER_INKLING2_MINI: {"num_kv_cache_layers": 8, "num_key_value_heads": 8, "head_dim": 128, "dtype_bytes": 2, "kvcache_block_size": 256, "fixed_bytes": 40 * 1056 * 2 * 8 * 128 * 2,
         "draft_bytes": int(0.69 * 2**30) + (57 << 20), "draft_bytes_per_token": 4096},  # its drafter (speculative decoding): weights and head table, then its context cache
-    ENHANCER_QWEN4_35B_A3B: {"num_kv_cache_layers": 10, "num_key_value_heads": 2, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256},
+    ENHANCER_QWEN4_35B_A3B: {"num_kv_cache_layers": 10, "num_key_value_heads": 2, "head_dim": 256, "dtype_bytes": 2, "kvcache_block_size": 256, "row_rings": True},  # row_rings: its exact ring is twice as long (_lm_engine_ring_rows)
 }
 _DEEPY_DEFAULT_GEN_IMAGE_ALIASES = {"Z_Image_Turbo": "Z Image Turbo", **DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_GEN_IMAGE_KEY]}
 _DEEPY_DEFAULT_EDIT_IMAGE_ALIASES = {"Qwen_Edit": DEEPY_DEFAULT_EDIT_IMAGE, **DEEPY_TEMPLATE_CONFIG_MIGRATIONS[DEEPY_TOOL_EDIT_IMAGE_KEY]}
@@ -244,6 +258,27 @@ def normalize_deepy_vram_mode(value: Any) -> str:
     return DEEPY_VRAM_MODE_UNLOAD
 
 
+def normalize_deepy_reserved_ram(value: Any) -> str:
+    text = str(value or "").strip()
+    hot = [DEEPY_RESERVED_RAM_HOT] + [f"{DEEPY_RESERVED_RAM_HOT}:{gb}" for gb in DEEPY_RESERVED_RAM_HOT_GB]
+    return text if text in (DEEPY_RESERVED_RAM_BASE, DEEPY_RESERVED_RAM_EXPERTS, *hot) else DEEPY_RESERVED_RAM_OFF
+
+
+def deepy_reserved_ram_attributes(mode: str) -> tuple[Any, int]:
+    """MMGP's _mm_keep_in_ram and _mm_keep_experts_bytes of the language model for a normalized mode."""
+    if mode.startswith(DEEPY_RESERVED_RAM_HOT):
+        return "hot", int(mode.partition(":")[2] or 0) << 30
+    return {DEEPY_RESERVED_RAM_BASE: True, DEEPY_RESERVED_RAM_EXPERTS: "experts"}.get(mode, False), 0
+
+
+def deepy_reserved_ram(server_config: dict[str, Any]) -> str:
+    """What of the local language model Deepy runs on stays in reserved RAM: off without a local Deepy."""
+    from shared.remote_llm.config import is_remote_engine, resolve_role_engine
+    if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)) or is_remote_engine(resolve_role_engine(server_config, "deepy")):
+        return DEEPY_RESERVED_RAM_OFF
+    return normalize_deepy_reserved_ram(server_config.get(DEEPY_RESERVED_RAM_KEY, DEEPY_RESERVED_RAM_OFF))
+
+
 def _normalize_deepy_variant(value: Any, aliases: dict[str, str], default: str) -> str:
     text = str(value or "").strip()
     return aliases.get(text, text) or default
@@ -299,6 +334,10 @@ def normalize_deepy_tool_swap_video(value: Any) -> str:
 
 def normalize_deepy_tool_edit_video(value: Any) -> str:
     return _normalize_deepy_variant(value, {}, DEEPY_DEFAULT_EDIT_VIDEO)
+
+
+def normalize_deepy_tool_gen_video_from_mockup(value: Any) -> str:
+    return _normalize_deepy_variant(value, {}, DEEPY_DEFAULT_GEN_VIDEO_FROM_MOCKUP)
 
 
 def normalize_deepy_context_tokens(value: Any) -> int:
@@ -601,6 +640,9 @@ def normalize_deepy_web_search(value: Any) -> str:
     return "enabled" if str(value or "").strip().lower() in {"enabled", "on", "true", "1", "yes"} else "disabled"
 
 
+normalize_deepy_shared_memory = normalize_deepy_web_search
+
+
 def normalize_deepy_advanced_transcription(value: Any) -> str:
     value = str(value or "").strip()
     return value if value in {choice for _label, choice in DEEPY_ADVANCED_TRANSCRIPTION_CHOICES} else DEEPY_ADVANCED_TRANSCRIPTION_DEFAULT
@@ -667,7 +709,7 @@ def estimate_deepy_kv_cache_mb(enhancer_enabled: Any, context_tokens: Any, kv_ca
     num_blocks = (tokens + block_size - 1) // block_size
     layers, heads, head_dim = int(spec["num_kv_cache_layers"]), int(spec["num_key_value_heads"]), int(spec["head_dim"])
     from shared.llm_engines.lmgp.layers.kv_formats import paged_kv_bytes
-    total_bytes = paged_kv_bytes(layers, heads, head_dim, num_blocks * block_size, resolve_deepy_kv_cache_quantization(kv_cache_quantization)[0], block_size, int(spec["dtype_bytes"]))
+    total_bytes = paged_kv_bytes(layers, heads, head_dim, num_blocks * block_size, resolve_deepy_kv_cache_quantization(kv_cache_quantization)[0], block_size, int(spec["dtype_bytes"]), row_rings=bool(spec.get("row_rings")))
     return _DEEPY_QWEN_VARIANT_LABELS.get(enhancer_no, "Qwen3.5"), int(round((total_bytes + spec.get("fixed_bytes", 0)) / (1024 * 1024)))
 
 
@@ -731,6 +773,7 @@ def normalize_deepy_runtime_config(server_config: dict[str, Any] | None) -> dict
         runtime_config[DEEPY_ALLOW_READ_FILE_SYSTEM_KEY] = normalize_deepy_file_system_access(runtime_config.get(DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_ACCESS_DEFAULT))
         if not remote:
             runtime_config[DEEPY_VRAM_MODE_KEY] = normalize_deepy_vram_mode(runtime_config.get(DEEPY_VRAM_MODE_KEY, DEEPY_VRAM_MODE_UNLOAD))
+            runtime_config[DEEPY_RESERVED_RAM_KEY] = normalize_deepy_reserved_ram(runtime_config.get(DEEPY_RESERVED_RAM_KEY, DEEPY_RESERVED_RAM_OFF))
         if qwen_local:
             runtime_config[DEEPY_CONTEXT_TOKENS_KEY] = normalize_deepy_context_tokens(runtime_config.get(DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT))
             runtime_config[DEEPY_COMPACTION_TYPE_KEY] = normalize_deepy_compaction_type(runtime_config.get(DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_TYPE_DEFAULT))
@@ -746,6 +789,7 @@ def get_deepy_default_runtime_config() -> dict[str, Any]:
         DEEPY_ENABLED_KEY: 0,
         DEEPY_TYPE_KEY: DEEPY_TYPE_DEFAULT,
         DEEPY_VRAM_MODE_KEY: DEEPY_VRAM_MODE_UNLOAD,
+        DEEPY_RESERVED_RAM_KEY: DEEPY_RESERVED_RAM_OFF,
         DEEPY_VOICE_LANGUAGE_KEY: "auto",
         DEEPY_TOOL_EDIT_IMAGE_KEY: DEEPY_DEFAULT_EDIT_IMAGE,
         DEEPY_TOOL_GEN_IMAGE_KEY: DEEPY_DEFAULT_GEN_IMAGE,
@@ -767,6 +811,7 @@ def get_deepy_default_runtime_config() -> dict[str, Any]:
         DEEPY_ROUTE_TAIL_SKIP_KEY: False,
         DEEPY_FAST_CPU_EXPERTS_KEY: False,
         DEEPY_QWEN4_UNCENSORED_KEY: True,
+        DEEPY_QWEN38_UNCENSORED_KEY: True,
         DEEPY_LOOP_CONTRAST_KEY: False,
         DEEPY_FAST_CONTEXT_READING_KEY: False,
         DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY: "",
@@ -798,7 +843,69 @@ def set_deepy_runtime_config(server_config: dict[str, Any] | None, server_config
         return normalized
 
 
+@dataclass(frozen=True)
+class LocalEngine:
+    """Local Deepy Prime runtime requested by one plugin job. Never written to server settings."""
+    engine: str
+    quantization: str
+    context_tokens: int
+    speculative_method: str
+    reserved_ram: str | None = None  # None inherits Deepy's setting, including any expert policy.
+    q4_kv_cache: bool = False  # Require four-bit keys and values, preserving a selected Q4 variant and exact window.
+
+    def apply(self, config):
+        from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, speculative_decoding_config
+        from shared.remote_llm.config import LLM_CONFIG_KEY, local_enhancer_id
+        model = local_enhancer_id(self.engine, fallback=0)
+        if model not in PRIME_ENHANCER_IDS:
+            raise ValueError(f"Unknown local Deepy Prime engine {self.engine}")
+        if self.reserved_ram is not None:
+            config = {**config, DEEPY_RESERVED_RAM_KEY: normalize_deepy_reserved_ram(self.reserved_ram)}
+        if self.q4_kv_cache:
+            body, exact = split_deepy_kv_cache_quantization(config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY))
+            if body not in ("q4", "q4_1"):
+                config = {**config, DEEPY_KV_CACHE_QUANTIZATION_KEY: join_deepy_kv_cache_quantization("q4", exact)}
+        return {**config, LLM_CONFIG_KEY: {**(config.get(LLM_CONFIG_KEY) or {}), "deepy": self.engine},
+                "enhancer_enabled": model, "prompt_enhancer_quantization": self.quantization,
+                DEEPY_CONTEXT_TOKENS_KEY: self.context_tokens, DEEPY_COMPACTION_TYPE_KEY: DEEPY_COMPACTION_TYPE_SUMMARIZE,
+                DEEPY_COMPACTION_THINKING_KEY: False, PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY: speculative_decoding_config(self.speculative_method)}
+
+
+_local_engine = ContextVar("deepy_local_engine", default=None)
+
+
+@contextmanager
+def engine_scope(engine):
+    """Scoped independently on the service thread and on the assistant worker that runs the model."""
+    token = _local_engine.set(engine)
+    try:
+        yield
+    finally:
+        _local_engine.reset(token)
+
+
+def engine_config(config):
+    engine = _local_engine.get()
+    return config if engine is None else engine.apply(config)
+
+
+def engine_key(config):
+    """Settings that distinguish loaded models and their saved conversational K/V."""
+    from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT, split_speculative_decoding
+    from shared.remote_llm.config import resolve_role_engine
+    quantization = config.get("prompt_enhancer_quantization", "quanto_int8")
+    edit = bool(config.get(DEEPY_QWEN38_UNCENSORED_KEY, True)) if quantization in ("gguf_tq1", "gguf_ptq1_25") else None
+    return (resolve_role_engine(config, "deepy"), config.get("enhancer_enabled", 0), quantization,
+            normalize_deepy_context_tokens(config.get(DEEPY_CONTEXT_TOKENS_KEY)), config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_KV_CACHE_QUANTIZATION_DEFAULT),
+            split_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)), edit,
+            deepy_reserved_ram(config))  # permanent pins are planned at model load, even for the same checkpoint
+
+
 def get_deepy_runtime_config() -> dict[str, Any]:
+    return engine_config(_configured_runtime())
+
+
+def _configured_runtime() -> dict[str, Any]:
     global _DEEPY_RUNTIME_CONFIG
     if isinstance(_DEEPY_RUNTIME_CONFIG, dict) and len(_DEEPY_RUNTIME_CONFIG) > 0:
         return _DEEPY_RUNTIME_CONFIG

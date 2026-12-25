@@ -56,6 +56,8 @@ export function mountDeliver(container) {
             ${check(shot === included.length && included.length, `${shot}/${included.length} shots shot`)}${doc.brief.review_before_edit ? check(approved === included.length && included.length, `${approved}/${included.length} approved by you`, review ? `${review} waiting for your review` : '') : ''}
             ${doc.brief.draft_resolution ? check(!drafts, drafts ? `${drafts}/${included.length} shots are still draft` : 'No shot is a draft', drafts ? 'The edit is made at the largest size among its takes: Shoot Final on the Board renders them at the target' : '') : ''}
             ${check(doc.brief.song || doc.edit.audio_mode === 'clips', doc.edit.audio_mode === 'song' ? 'Soundtrack: the song' : doc.edit.audio_mode === 'mix' ? 'Soundtrack: song and shot sound' : 'Soundtrack: shot sound')}</div>
+            <div class="row" style="margin-top:12px" title="The shape of the export, cropped from the middle of the picture: nothing is shot again"><span class="muted grow" style="font-size:12.5px">${icon('ratio')} Frame</span>
+              <select class="select" id="frame" style="width:auto">${[['', 'As shot'], ['2.39:1', '2.39:1 cinema'], ['2:1', '2:1'], ['1.85:1', '1.85:1'], ['16:9', '16:9'], ['4:3', '4:3'], ['1:1', '1:1 square'], ['4:5', '4:5 portrait'], ['9:16', '9:16 vertical']].map(([value, label]) => `<option value="${value}" ${(doc.edit.frame || '') === value ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
             <div class="row" style="margin-top:12px"><button class="btn ${latest && !stale ? '' : 'primary'} grow" id="assemble" ${availability(actions.assembleBlocked(doc))}>${icon('film')} ${latest ? 'Assemble again' : 'Assemble'}</button>
               <button class="btn" id="ask" ${availability(actions.directorBlocked() || actions.assembleBlocked(doc), 'The showrunner assembles the edit, watches it and reports')}>${icon('director')} Showrunner review</button></div></div>
           ${current ? `<div class="panel" style="padding:16px"><div class="label">${icon('info')} Version ${number(current.id)} · ${esc(clock(current.time))}</div><div class="col" style="gap:6px;font-size:13px">
@@ -63,7 +65,7 @@ export function mountDeliver(container) {
             <div class="row"><span class="muted grow">Picture</span><b>${current.width || '?'}×${current.height || '?'}${current.fps ? ` · ${current.fps} fps` : ''}</b></div>
             <div class="row"><span class="muted grow">Made by</span><b>${current.by === 'deepy' ? 'the showrunner' : 'you'} · ${esc(method(current))}</b></div>
             <div class="row"><span class="muted grow">When</span><b>${ago(current.time)}</b></div></div>
-            ${state.upscaling ? `<select class="select" style="margin-top:12px" disabled title="${esc(state.upscaling.status || 'Upscaling…')}"><option>Upscaling${state.upscaling.progress != null ? ` · ${Math.round(state.upscaling.progress)}%` : '…'}</option></select>`
+            ${state.upscaling ? `<div class="muted" role="status" style="margin-top:12px">${esc(state.upscaling.status || 'Upscaling…')}${state.upscaling.step != null && state.upscaling.steps > 0 ? ` · ${esc(state.upscaling.step)}/${esc(state.upscaling.steps)}` : ''}</div>`
               : `<div class="col" style="gap:6px;margin-top:12px"><div class="row" style="gap:6px;flex-wrap:nowrap"><select class="select grow" id="upscale" title="The same edit at a larger size, by one of WanGP's upsamplers: faces and lips stay as they are. For more detail in every shot, Shoot Final renders them again at the target size"><option value="">Upscale this version…</option></select>
                 <select class="select" id="upscale-scale" hidden title="How many times larger" style="width:auto"></select><button class="btn" id="upscale-go" hidden>${icon('bolt')} Upscale</button></div>
                 <div class="muted" id="upscale-help" hidden style="font-size:12.5px"></div></div>`}
@@ -85,6 +87,7 @@ export function mountDeliver(container) {
       render();
     };
     container.querySelector('#ask').onclick = () => actions.direct('assemble');
+    container.querySelector('#frame').onchange = event => actions.ops([{ op: 'edit', fields: { frame: event.target.value } }]);
     container.querySelector('#deep-review')?.addEventListener('click', () => actions.direct('review', '', [], { show: true }));
     container.querySelector('#review-fix-all')?.addEventListener('click', () => {
       const found = latest.review.findings.filter(item => item.shots.length);
@@ -124,7 +127,18 @@ export function mountDeliver(container) {
       });
       go.addEventListener('click', async () => {
         const item = list.find(entry => entry.id === upscale.value);
-        if (item) try { await api.upscale(state.pid, current.id, item.id, item.multipliers.length ? +scale.value : null); state.upscaling = { version: current.id }; render(); toast('Upscaling the version: it comes in Versions when ready.', 'info'); } catch (error) { toast(error.message, 'error', 7000); }
+        if (!item) return;
+        const multiplier = item.multipliers.length ? +scale.value : null;
+        state.upscaling = { version: current.id };
+        render();
+        try {
+          await api.upscale(state.pid, current.id, item.id, multiplier);
+          if (state.upscaling) toast('The upscaled video will appear in Versions.', 'info');
+        } catch (error) {
+          state.upscaling = null;
+          render();
+          toast(error.message, 'error', 7000);
+        }
       });
     }
     bindSound();

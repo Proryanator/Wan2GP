@@ -2,7 +2,7 @@
 // Showrunner panel: the conversation in time order, what the showrunner is doing now, an input for tasks or notes while it works, and what can be done at this moment.
 import { state, actions, activity, deepyWait } from './app.js';
 import { api } from './api.js';
-import { icon, esc, shotRefs, count, availability, markdownHtml } from './ui.js';
+import { icon, esc, shotRefs, inspectionLabel, count, availability, markdownHtml } from './ui.js';
 import { showItem } from './bin.js';
 import { toShoot, shootTime } from './storyboard.js';
 import { askForFix } from './fix.js';
@@ -92,6 +92,10 @@ export function mountDirector(root) {
       items.push(['assemble', 'film', 'Assemble', 'The showrunner assembles the edit, watches it and reports', blocked || actions.assembleBlocked(doc)], ['plan', 'wand', 'Re-plan', '', blocked || actions.planBlocked(doc)]);
       if (['cancelled', 'error', 'interrupted'].includes(doc.director.last?.status)) items.push(['continue', 'play', 'Continue', '', blocked]);
     }
+    if (!working()) {
+      const start = doc.director.conversation_start || 0, said = doc.log.some(entry => entry.time >= start && entry.by !== 'system');
+      items.push(['new-conversation', 'chat', 'New conversation', 'Start again without what was said before: the production stays as it is', said ? '' : 'Nothing has been said in this conversation yet.']);
+    }
     write(root.querySelector('#d-actions'), items.map(([task, iconName, label, title, reason]) => `<button class="chip clickable ${task === 'stop' ? 'danger' : ''}" data-task="${task}" ${availability(reason, title)}>${icon(iconName)}${label}</button>`).join(''));
     const shots = about(), numbers = shots.map(id => doc.shots.findIndex(shot => shot.id === id) + 1).filter(Boolean);
     write(root.querySelector('#d-context'), numbers.length ? `<span class="chip context" title="Your message is about the selected shots">${icon('target')}About shot${numbers.length > 1 ? 's' : ''} ${numbers.join(', ')}<button class="context-x" id="d-context-x" title="Send without the selected shots">${icon('x')}</button></span>` : '');
@@ -104,6 +108,7 @@ export function mountDirector(root) {
     if (task === 'stop') actions.stop();
     else if (task === 'pause' || task === 'pause-now') actions.pause(task === 'pause-now');
     else if (task === 'resume') actions.resume();
+    else if (task === 'new-conversation') actions.newConversation();
     else if (task === 'reshoot' && !working()) askForFix([...state.selection]);
     else if (task && !working()) actions.direct(task);
   });
@@ -144,7 +149,7 @@ export function mountDirector(root) {
 
   function stepLine(step, logged) {
     if (step.said != null) return logged.has(asLogged(step.said)) ? '' : `<div class="msg deepy md">${said(step.said.slice(-1800))}</div>`;  // its last words join the log when its task ends
-    const tool = step.tool, label = tool.label || tool.name || '', failed = tool.status === 'error' || tool.error;
+    const tool = step.tool, label = inspectionLabel(tool, state.doc.shots), failed = tool.status === 'error' || tool.error;
     if (!showAllErrors && (/Schema$/.test(label) || (failed && (REFUSED.test(tool.error || '') || /^(Unknown Tool|Retrying)/.test(label))))) return '';  // the contracts it reads, the calls it corrects by itself
     return `<div class="step ${failed ? 'error' : tool.status}">${icon(tool.status === 'running' ? 'loader' : failed ? 'alert' : 'check')}<span>${shotNames(label.replace(/^Showrunner: /, ''))}${tool.error ? `<span class="why">${esc(showAllErrors ? tool.error : tool.error.slice(0, 200))}</span>` : ''}</span></div>`;
   }
@@ -153,7 +158,7 @@ export function mountDirector(root) {
   function renderFeed() {
     const doc = state.doc, live = state.live;
     noteSteps();
-    const logged = new Set(doc.log.slice(-8).map(entry => entry.text)), steps = live.steps.slice(-MAX_STEPS), items = [];
+    const logged = new Set(doc.log.slice(-8).map(entry => entry.text)), steps = live.steps.slice(-MAX_STEPS), items = [], start = doc.director.conversation_start || 0;
     let next = 0;
     for (let index = 0; index <= doc.log.length; index++) {
       if (!next && steps[0]?.anchor <= index && live.steps.length > MAX_STEPS) items.push(['more', `<div class="step more">${count(live.steps.length - MAX_STEPS, 'earlier step')}</div>`]);
@@ -161,7 +166,7 @@ export function mountDirector(root) {
         const line = stepLine(steps[next], logged);
         if (line) items.push([steps[next].key ?? steps[next].tool.id, line]);
       }
-      if (index < doc.log.length) {
+      if (index < doc.log.length && doc.log[index].time >= start) {  // the current conversation's: a new one leaves the old lines out
         const entry = doc.log[index];
         if (!lines.has(entry.id)) lines.set(entry.id, message(entry));
         items.push([entry.id, lines.get(entry.id)]);
@@ -179,10 +184,10 @@ export function mountDirector(root) {
   function send(later = false) {
     const text = input.value.trim();
     if (!text) return;
-    const selected = about();
+    const chosen = about(), selected = /\bshots?\s*#?\d/i.test(text) ? [] : chosen;  // a message that names its shots ("make shot 2 longer") goes without the selection's
     const full = selected.length ? `About ${selected.join(", ")}: ${text}` : text;  // shown as "About shot 2, shot 3: …"
     input.value = '';
-    ignored = selected.join(',');  // a selection is about one message: selecting again brings the chip back
+    ignored = chosen.join(',');  // a selection is about one message: selecting again brings the chip back
     autosize();
     if (later && (working() || paused())) actions.queue(full);
     else if (working()) actions.steer(full);

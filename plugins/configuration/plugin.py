@@ -11,17 +11,20 @@ import html
 import json
 import os
 from shared.utils.config_store import config_snapshot, update_config
+from shared.utils import queue_tasks
 from plugins.configuration import processor_menus
+from plugins.configuration.memory_tab import memory_tab
 from plugins.configuration.skills_tab import skills_tab
 from preprocessing.processors import DEPTH_VARIANT_CHOICES
 from preprocessing.rembg.assets import MODEL_CHOICES as REMBG_MODEL_CHOICES, MODEL_KEY as REMBG_MODEL_KEY
-from shared.mcp.config import DEFAULT_PORT, server_port
+from shared.mcp.config import DEFAULT_PORT, agent_workspace_mode, server_port
 from shared.gradio.form_sync import GradioForm
 from shared.gradio.app_icons import icon as app_icon
 from shared.utils.form_sync import Saved
 from shared.deepy.config import DEEPY_VOICE_LANGUAGE_KEY, deepy_voice_language_choices, normalize_deepy_voice_language
-from shared.deepy.assets import WHISPER_MODEL_CHOICES, WHISPER_MODEL_KEY
+from shared.deepy.assets import LIVE_VOICE_MODEL_CHOICES, LIVE_VOICE_MODEL_KEY, WHISPER_MODEL_CHOICES, WHISPER_MODEL_KEY
 from shared.deepy.voice import VOICE_MODE_KEY, VOICE_MODE_CHOICES, voice_mode
+from shared.deepy import publications
 from shared.deepy.engine import get_or_create_assistant_session
 from shared.gradio import assistant_chat, gradio_queue_focus_patch, media_cache, model_output_filter, ui_studio
 from shared.gradio.hierarchy_selector import HierarchySelector
@@ -56,6 +59,7 @@ from shared.deepy.config import (
     DEEPY_ROUTE_TAIL_SKIP_KEY,
     DEEPY_FAST_CPU_EXPERTS_KEY,
     DEEPY_QWEN4_UNCENSORED_KEY,
+    DEEPY_QWEN38_UNCENSORED_KEY,
     DEEPY_CONTEXT_TOKENS_MIN,
     DEEPY_CONTEXT_TOKENS_DEFAULT,
     DEEPY_CONTEXT_TOKENS_KEY,
@@ -75,6 +79,12 @@ from shared.deepy.config import (
     DEEPY_KV_CACHE_QUANTIZATION_AUTO,
     DEEPY_KV_CACHE_QUANTIZATION_KEY,
     DEEPY_VRAM_MODE_KEY,
+    DEEPY_RESERVED_RAM_KEY,
+    DEEPY_RESERVED_RAM_OFF,
+    DEEPY_RESERVED_RAM_BASE,
+    DEEPY_RESERVED_RAM_EXPERTS,
+    DEEPY_RESERVED_RAM_HOT,
+    DEEPY_RESERVED_RAM_HOT_GB,
     DEEPY_VRAM_MODE_ALWAYS_LOADED,
     DEEPY_VRAM_MODE_UNLOAD,
     DEEPY_VRAM_MODE_UNLOAD_ON_REQUEST,
@@ -96,6 +106,9 @@ from shared.deepy.config import (
     normalize_deepy_web_search,
     DEEPY_WEB_SEARCH_DEFAULT,
     DEEPY_WEB_SEARCH_KEY,
+    normalize_deepy_shared_memory,
+    DEEPY_SHARED_MEMORY_DEFAULT,
+    DEEPY_SHARED_MEMORY_KEY,
     DEEPY_ADVANCED_TRANSCRIPTION_CHOICES,
     DEEPY_ADVANCED_TRANSCRIPTION_DEFAULT,
     DEEPY_ADVANCED_TRANSCRIPTION_KEY,
@@ -121,6 +134,7 @@ from shared.deepy.config import (
     normalize_deepy_prime_guidance,
     normalize_deepy_prime_mcp_servers,
     normalize_deepy_vram_mode,
+    normalize_deepy_reserved_ram,
     normalize_deepy_type,
     set_deepy_runtime_config,
     split_deepy_mode,
@@ -170,7 +184,7 @@ from shared.remote_llm.config import (ENHANCER_INKLING2_MINI as INKLING2_MINI_PR
                                       QWEN35_ENHANCER_IDS as QWEN35_PROMPT_ENHANCER_IDS)
 QWEN35_QUANTIZATION_CHOICES = [("Quanto Int8 (recommended, better quality)", "quanto_int8"), ("GGUF Q4 (less VRAM/RAM & faster if kernels are installed, but worse quality)", "gguf")]
 QWEN38_9B_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4_K_M (default, fits 8 GB of VRAM)", "gguf"), ("GGUF Uncensored Q8_0 (closest to full precision, needs about 12 GB of VRAM)", "gguf_q8")]
-QWEN38_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4 (highest quality and VRAM/RAM use, for 24 GB of VRAM or more)", "gguf"), ("GGUF Uncensored IQ3_S (Q3, middle quality and VRAM/RAM use, for 16 GB of VRAM or more)", "gguf_q3"), ("GGUF Uncensored Q2 (lower quality and VRAM/RAM use)", "gguf_q2"), ("Bonsai 2.5 Uncensored PTQ1_0 (Q1, ternary, lowest VRAM/RAM use, recommended for less than 16 GB of VRAM, requires kernels 1.0.22+)", "gguf_ptq1_25"), ("Bonsai 2.0 Abliterated PTQ1_0 (Q1, ternary, the earlier release, as light as 2.5, requires kernels 1.0.22+)", "gguf_ptq1")]
+QWEN38_QUANTIZATION_CHOICES = [("GGUF Uncensored Q4 (highest quality and VRAM/RAM use, for 24 GB of VRAM or more)", "gguf"), ("GGUF Uncensored IQ3_S (Q3, middle quality and VRAM/RAM use, for 16 GB of VRAM or more)", "gguf_q3"), ("GGUF Uncensored Q2 (lower quality and VRAM/RAM use)", "gguf_q2"), ("Loyal 6GB TQ1_0 (Q1, ternary, optional uncensoring, requires GGUF kernels 1.0.36+)", "gguf_tq1"), ("Bonsai 2.5 PTQ1_0 (Q1, ternary, recommended below 16 GB of VRAM, requires kernels 1.0.22+)", "gguf_ptq1_25"), ("Bonsai 2.0 Abliterated PTQ1_0 (Q1, ternary, the earlier release, as light as 2.5, requires kernels 1.0.22+)", "gguf_ptq1")]
 QWEN38_QUANTIZATIONS = tuple(value for _, value in QWEN38_QUANTIZATION_CHOICES)
 
 
@@ -229,6 +243,20 @@ def deepy_filesystem_ui_state(deepy_type):
     return access, everywhere
 
 
+def local_llm_tabs_ui_state(enhancer_id, deepy_enabled):
+    """What the settings tabs of a local LLM have to show: the visible tabs, Deepy's loading options and the options of models that stream their experts."""
+    qwen, experts = enhancer_id in QWEN_PROMPT_ENHANCER_IDS, enhancer_id in EXPERT_STREAMING_PROMPT_ENHANCER_IDS
+    loading = deepy_enabled and not mmgp_runtime.shared_memory()  # a shared-memory PC keeps Deepy loaded (in VRAM or parked in reserved RAM): no loading mode to choose
+    return {"context_window": deepy_enabled and qwen, "memory": loading or experts, "sampling": True, "kv_cache": qwen}, loading, experts
+
+
+# Gradio keeps a tab selected when it becomes hidden, which leaves the group empty: open its first tab instead.
+SHOW_LLM_TAB_JS = """() => {requestAnimationFrame(() => {
+    const tabs = document.getElementById('deepy_llm_tabs');
+    if (tabs && [...tabs.querySelectorAll('[role=tabpanel]')].every(panel => panel.style.display === 'none')) tabs.querySelector('[role=tab]')?.click();
+});}"""
+
+
 IMPLICIT_DYNAMIC_PROFILES = (1, 3, 3.5) # these profiles always enable dynamic preload
 PRELOAD_MODES = [("Default", "default"), ("Dynamic", "dynamic"), ("Manual", "manual")]
 MEMORY_ADVICE = """**Profile 4 is recommended for most PCs.** It sends the main model to the GPU part by part while the GPU works: models larger than your VRAM still run, most of the VRAM stays free for long videos or large images, and the speed cost is small. *Reserved RAM* is memory set aside to make these transfers fast. Other programs cannot use it, so only part of your RAM is reserved.
@@ -240,11 +268,11 @@ MEMORY_ADVICE = """**Profile 4 is recommended for most PCs.** It sends the main 
 **Profiles 1 and 3 enable Dynamic Preload automatically:** profile 1 uses profile 2's RAM policy, and profile 3 uses profile 4's. They keep as much of each model in VRAM as fits alongside the generation's working memory, streaming the remaining layers. **Profile 3 is the default for new audio configurations.** Profile 3+ has the same placement policy without reserved RAM. LM engines that require fixed weight addresses use uncaptured steps while layers can move; models with MMGP block graphs can retain those graphs during offloading.
 
 Change the settings below only if needed:
-- **Your PC runs short of RAM:** lower *Reserved RAM for Pinning* and keep *Smart Memory Pinning* On.
+- **Your PC runs short of RAM:** lower *Reserved RAM for Pinning*. WanGP automatically uses a transfer buffer for streamed blocks that do not fit in the reserved space.
 - **Out of VRAM errors:** lower the preloads, or choose a higher *VAE Tiling* preset or Profile 4+.
 - **Plenty of RAM and VRAM for your models:** Profile 1 is a bit faster."""
 
-SHARED_MEMORY_ADVICE = """**Your GPU shares its memory with the system (RTX Spark, DGX Spark): WanGP manages it for you.** Each model goes to VRAM first, as far as it fits; the parts that do not fit stay in *Reserved RAM*, where the GPU reads them in place, and the models you switch away from stay ready there instead of being unloaded, so switching back is fast. Memory Profiles, VRAM Preloads, Smart Memory Pinning, Lora pinning and keeping models in VRAM do not apply to this PC and are hidden.
+SHARED_MEMORY_ADVICE = """**Your GPU shares its memory with the system (RTX Spark, DGX Spark): WanGP manages it for you.** Each model goes to VRAM first, as far as it fits; the parts that do not fit stay in *Reserved RAM*, where the GPU reads them in place, and the models you switch away from stay ready there instead of being unloaded, so switching back is fast. Memory Profiles, VRAM Preloads, Lora pinning and keeping models in VRAM do not apply to this PC and are hidden.
 
 - **Your PC runs short of RAM:** lower *Reserved RAM for Pinning*.
 - **Out of VRAM errors:** choose a higher *VAE Tiling* preset."""
@@ -422,15 +450,32 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         value=self.server_config.get("loras_root", "loras"),
                         interactive=not self.args.lock_config
                     )
+                    self.save_queue_step_by_step_choice = gr.Dropdown(
+                        choices=[("When WanGP Closes (fastest)", 0), ("Task by Task (survives crashes)", 1)],
+                        value=int(bool(self.server_config.get(queue_tasks.CONFIG_KEY, 0))),
+                        label="Save the Queue",
+                        info="When WanGP Closes: the whole queue is saved once, in queue.zip, when WanGP closes; nothing is written while it runs, but a crash, a forced stop or a power cut loses the queue "
+                             "(a generation error is caught by the option below). Task by Task: each task is saved in its own file as soon as it is queued, and the file is deleted once the task is done, "
+                             "so the queue survives anything; the cost is a short delay whenever tasks are added or reordered, and media used by several tasks are stored once per task.",
+                        interactive=not self.args.lock_config
+                    )
                     self.save_queue_if_crash_choice = gr.Dropdown(
                         choices=[("Disabled", 0), ("Overwrite Last Error Queue", 1), ("Create a New Error Queue File", 2)],
                         value=self.server_config.get("save_queue_if_crash", 1),
                         label="Save Queue if Crash during Generation",
+                        info="When a generation fails, the queue it stopped is saved as an error queue that you can load again. When the queue is saved Task by Task, the error queue holds only the failed task "
+                             "(to retry or report it): the pending tasks stay in their files and reload at the next start.",
                         interactive=not self.args.lock_config
                     )
                     self.UI_theme_choice = gr.Dropdown(
                         choices=ui_studio.THEME_CHOICES,
                         value=self.server_config.get("UI_theme", "default"), label="UI Theme (requires restart)"
+                    )
+                    self.christmas_decorations = gr.Dropdown(
+                        choices=[("December Only", "december"), ("Always", "always"), ("Off", "off")],
+                        value=self.server_config.get("christmas_decorations", "december"), label="Christmas Decorations",
+                        info="Snow falls while WanGP is idle. When generation starts, only the flakes already on screen keep falling.",
+                        interactive=not self.args.lock_config,
                     )
                     self.floating_generate_button_choice = gr.Checkbox(
                         value=self.server_config.get("floating_generate_button", True),
@@ -538,19 +583,11 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     self.video_profile_choice, self.image_profile_choice, self.audio_profile_choice = profiles.values()
                     self.video_preload_mode_choice, self.image_preload_mode_choice, self.audio_preload_mode_choice = modes.values()
                     self.video_preload_choice, self.image_preload_choice, self.audio_preload_choice = preloads.values()
-                    with gr.Row():
-                        self.smart_memory_pinning_choice = gr.Dropdown(
-                            choices=[("On: faster, uses 1-2 GB more Reserved RAM", True), ("Off: slower, saves 1-2 GB of Reserved RAM", False)],
-                            value=self.server_config.get("smart_memory_pinning", True),
-                            label="Smart Memory Pinning",
-                            info="Helps most with Profile 5 and image models. Allocate a 1-2GB Reserved RAM buffer to accelerate transfers.",
-                            visible=not shared_memory,
-                        )
-                        self.perc_reserved_mem_max_choice = gr.Slider(
-                            0, 80, value=self.server_config.get("perc_reserved_mem_max", 0), step=5,
-                            label="Reserved RAM for Pinning (% of RAM, 0 = Auto)",
-                            info="Auto: 40% on Windows, 60% on Linux. Same as the command line --perc-reserved-mem-max (a fraction, e.g. 0.4), which takes precedence, and as the environment variable perc_reserved_mem_max, which this setting overrides.",
-                        )
+                    self.perc_reserved_mem_max_choice = gr.Slider(
+                        0, 80, value=self.server_config.get("perc_reserved_mem_max", 0), step=5,
+                        label="Reserved RAM for Pinning (% of RAM, 0 = Auto)",
+                        info="Auto: 40% on Windows, 60% on Linux and on PCs whose GPU shares the system's memory (RTX Spark). Same as the command line --perc-reserved-mem-max (a fraction, e.g. 0.4), which takes precedence, and as the environment variable perc_reserved_mem_max, which this setting overrides.",
+                    )
                     self.llm_cpu_compute_choice = gr.Dropdown(
                         choices=[("Auto: the CPU helps when it is faster on this PC (recommended)", "auto"),
                                  ("On: the CPU always helps, even when it is slower (to compare)", "on"),
@@ -627,7 +664,9 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     gr.Markdown("**Speech Recognition**")
                     with gr.Group():
                         self.whisper_model_choice = gr.Dropdown(choices=WHISPER_MODEL_CHOICES, value=self.server_config.get(WHISPER_MODEL_KEY, "auto"), interactive=not self.args.lock_config,
-                            label="Whisper Model (Deepy Voice Input and Transcriptions, Prompt Enhancer, Reference Transcripts and Speech Alignment of Audio Models)")
+                            label="Whisper Model (Deepy Transcriptions, Prompt Enhancer, Subtitles, Reference Transcripts and Speech Alignment of Audio Models)")
+                        self.live_voice_model_choice = gr.Dropdown(choices=LIVE_VOICE_MODEL_CHOICES, value=self.server_config.get(LIVE_VOICE_MODEL_KEY, "auto"), interactive=not self.args.lock_config,
+                            label="Live Voice Model (Microphone of Deepy and of the Prompts, Soulmancer)", elem_id="live_voice_model")
 
 
                 with gr.Tab("Deepy / Prompt Enhancer"):
@@ -671,6 +710,13 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             visible=not deepy_remote_default and enhancer_enabled_value == QWEN4_35B_A3B_PROMPT_ENHANCER_ID,
                             scale=1,
                         )
+                        self.deepy_qwen38_uncensored_choice = gr.Checkbox(
+                            value=bool(self.server_config.get(DEEPY_QWEN38_UNCENSORED_KEY, True)),
+                            label="Uncensored",
+                            info="Reduces refusals on Loyal and Bonsai 2.5. May affect wording and reasoning. Turn off to use the original model.",
+                            visible=not deepy_remote_default and enhancer_enabled_value == QWEN38_PROMPT_ENHANCER_ID and enhancer_quantization_value in ("gguf_tq1", "gguf_ptq1_25"),
+                            scale=1,
+                        )
                     deepy_context_tokens_default = normalize_deepy_context_tokens(self.server_config.get(DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_DEFAULT))
                     if deepy_type_default == DEEPY_TYPE_PRIME:
                         deepy_context_tokens_default = max(deepy_compaction_min_tokens(self.server_config.get(DEEPY_COMPACTION_TYPE_KEY), self.server_config.get(DEEPY_COMPACTION_THINKING_KEY, DEEPY_COMPACTION_THINKING_DEFAULT)), deepy_context_tokens_default)
@@ -685,31 +731,6 @@ class ConfigTabPlugin(WAN2GPPlugin):
                         return compaction_type
                     with gr.Row():
                         self.enhancer_mode_choice = gr.Dropdown(choices=[("Manual Button Only", 1),("Manual Button + Automatic on Generation", 0)], value=self.server_config.get("enhancer_mode", 1), label="Prompt Enhancer Usage")
-                    with gr.Row(visible=not deepy_remote_default) as self.enhancer_sampling_row:
-                        self.prompt_enhancer_temperature_choice = gr.Slider(
-                            0.1,
-                            1.5,
-                            value=self.server_config.get("prompt_enhancer_temperature", 0.6),
-                            step=0.01,
-                            show_reset_button=False,
-                            label="Sampling Temperature (High = More Creativity)",
-                            interactive=not self.args.lock_config,
-                        )
-                        self.prompt_enhancer_top_p_choice = gr.Slider(
-                            0.1,
-                            1.0,
-                            value=self.server_config.get("prompt_enhancer_top_p", 0.9),
-                            step=0.01,
-                            show_reset_button=False,
-                            label="Sampling Top-p (High = More Variety)",
-                            interactive=not self.args.lock_config,
-                        )
-                        self.prompt_enhancer_randomize_seed_choice = gr.Checkbox(
-                            value=self.server_config.get("prompt_enhancer_randomize_seed", True),
-                            label="Randomize Prompt Enhancer Seed",
-                            elem_classes="cbx_bottom",
-                            interactive=not self.args.lock_config,
-                        )
                     speculative_choices, speculative_method, token_choices, speculative_tokens = speculative_decoding_ui_state(
                         enhancer_enabled_value, enhancer_quantization_value, self.server_config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT))
                     with gr.Row(visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.enhancer_speculative_row:
@@ -723,8 +744,104 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             info="Maximum draft tokens per prediction. Auto picks the count for your model and GPU. More tokens can increase memory use and may be slower",
                             interactive=bool(token_choices) and not self.args.lock_config,
                         )
-                    with gr.Group(visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.enhancer_decoding_row:
-                        with gr.Row():
+                    self.deepy_type_choice = gr.Dropdown(
+                        choices=[("Disabled", DEEPY_TYPE_DISABLED), ("Deepy Zero", DEEPY_TYPE_ZERO), ("Deepy Prime", DEEPY_TYPE_PRIME)],
+                        value=deepy_type_default,
+                        label="Deepy",
+                        info="Deepy Zero uses local Qwen models for focused tasks such as generation, editing and transcription. Deepy Prime plans multi-step projects, manages workspace files and can use external tools; it requires a local Qwen4 or Qwen3.8 model (Qwen4 recommended) or an external LLM.",
+                        elem_id="deepy_type_choice",
+                    )
+                    self.deepy_type_value = gr.HTML(value=deepy_type_default, elem_id="deepy_type_value")
+                    llm_tabs_visible, deepy_loading_visible, expert_options_visible = local_llm_tabs_ui_state(enhancer_enabled_value, deepy_type_default != DEEPY_TYPE_DISABLED)
+                    self.deepy_llm_heading = gr.Markdown("### LLM Engine Configuration", visible=not deepy_remote_default)
+                    with gr.Tabs(selected=next(tab for tab, visible in llm_tabs_visible.items() if visible), visible=not deepy_remote_default, elem_id="deepy_llm_tabs") as self.deepy_llm_tabs:
+                        with gr.Tab("Context Window", id="context_window", visible=llm_tabs_visible["context_window"]) as self.deepy_context_tab:
+                            self.deepy_context_tokens_choice = gr.Slider(
+                                minimum=DEEPY_CONTEXT_TOKENS_MIN,
+                                maximum=256000,
+                                value=deepy_context_tokens_default,
+                                step=512,
+                                show_reset_button=False,
+                                label=format_deepy_context_tokens_label(self.server_config.get("enhancer_enabled", 0), deepy_context_tokens_default, deepy_kv_cache_quantization_default),
+                                info="More tokens retain more conversation and tool history, but use more VRAM.",
+                            )
+                            self.deepy_compaction_type_choice = gr.Dropdown(
+                                choices=[("Discard Oldest Entries", DEEPY_COMPACTION_TYPE_DISCARD), (f"Summarize (recommended, {DEEPY_COMPACTION_SUMMARIZE_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_TYPE_SUMMARIZE), (f"Summarize with Thinking ({DEEPY_COMPACTION_THINKING_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_CHOICE_THINKING)],
+                                value=current_compaction_choice,
+                                label="Compaction Type When Context is Full",
+                                info="Choose how to make room when the conversation fills the context window.",
+                            )
+                            self.deepy_fast_context_reading_choice = gr.Checkbox(
+                                value=bool(self.server_config.get(DEEPY_FAST_CONTEXT_READING_KEY, False)),
+                                label="Faster Context Reading",
+                                info="With a KV cache in INT8 or below: tool results, documents and restored conversations are read up to twice as fast. Takes up to about 140 MB of VRAM while reading; the wording of answers can differ.",
+                            )
+                        with gr.Tab("RAM / VRAM", id="memory", visible=llm_tabs_visible["memory"]) as self.deepy_ram_vram_tab:
+                            self.deepy_vram_mode_choice = gr.Dropdown(
+                                choices=[
+                                    ("Unload from VRAM as soon as possible", DEEPY_VRAM_MODE_UNLOAD),
+                                    ("Unload from VRAM if VRAM requested by another WanGP component", DEEPY_VRAM_MODE_UNLOAD_ON_REQUEST),
+                                    ("Always loaded in VRAM", DEEPY_VRAM_MODE_ALWAYS_LOADED),
+                                ],
+                                value=normalize_deepy_vram_mode(self.server_config.get(DEEPY_VRAM_MODE_KEY, DEEPY_VRAM_MODE_UNLOAD)),
+                                label="Deepy VRAM Loading Mode (the longer Deepy stays in VRAM, the less time it takes Deepy to resume thinking after a gen or a user turn)",
+                                visible=deepy_loading_visible,
+                            )
+                            self.deepy_reserved_ram_choice = gr.Dropdown(
+                                choices=[("Disabled", DEEPY_RESERVED_RAM_OFF), ("Base Model", DEEPY_RESERVED_RAM_BASE),
+                                         ("Base Model and Most Used Experts (as many as VRAM can hold)", DEEPY_RESERVED_RAM_HOT),
+                                         *[(f"Base Model and Most Used Experts ({gb} GB)", f"{DEEPY_RESERVED_RAM_HOT}:{gb}") for gb in DEEPY_RESERVED_RAM_HOT_GB],
+                                         ("Base Model and All Experts", DEEPY_RESERVED_RAM_EXPERTS)],
+                                value=normalize_deepy_reserved_ram(self.server_config.get(DEEPY_RESERVED_RAM_KEY, DEEPY_RESERVED_RAM_OFF)),
+                                label="Keep Deepy in Reserved RAM",
+                                info="Deepy's model stays in RAM while other models run, so it is back in VRAM at full speed after a generation. That RAM is taken from what the generation models can pin. "
+                                     "Experts: for Qwen3.8 Flash-Next and Qwen4, whose experts are most of their size; the most used ones are those Deepy keeps in VRAM, the others stay in RAM as long as Windows leaves them.",
+                                visible=deepy_loading_visible,
+                            )
+                            self.deepy_route_tail_skip_choice = gr.Checkbox(
+                                value=bool(self.server_config.get(DEEPY_ROUTE_TAIL_SKIP_KEY, False)),
+                                label="Skip Low-Ranked Experts",
+                                info="Qwen3.8 Flash-Next and Qwen4: faster answers, slightly less precise. Leaves out the least important work when it is not already in VRAM.",
+                                visible=expert_options_visible,
+                            )
+                            self.deepy_fast_cpu_experts_choice = gr.Checkbox(
+                                value=bool(self.server_config.get(DEEPY_FAST_CPU_EXPERTS_KEY, False)),
+                                label="Faster CPU Experts",
+                                info="Qwen3.8 Flash-Next and Qwen4 on cards of 12 GB or less: the work that does not fit in VRAM runs faster on the processor (up to 1.5x on 8 GB), slightly less precise. The same question can then get different wording from one run to the next.",
+                                visible=expert_options_visible,
+                            )
+                        with gr.Tab("Sampling", id="sampling", visible=llm_tabs_visible["sampling"]) as self.enhancer_sampling_tab:
+                            self.prompt_enhancer_temperature_choice = gr.Slider(
+                                0.1,
+                                1.5,
+                                value=self.server_config.get("prompt_enhancer_temperature", 0.6),
+                                step=0.01,
+                                show_reset_button=False,
+                                label="Sampling Temperature (High = More Creativity)",
+                                interactive=not self.args.lock_config,
+                            )
+                            self.prompt_enhancer_top_p_choice = gr.Slider(
+                                0.1,
+                                1.0,
+                                value=self.server_config.get("prompt_enhancer_top_p", 0.9),
+                                step=0.01,
+                                show_reset_button=False,
+                                label="Sampling Top-p (High = More Variety)",
+                                interactive=not self.args.lock_config,
+                            )
+                            self.prompt_enhancer_randomize_seed_choice = gr.Checkbox(
+                                value=self.server_config.get("prompt_enhancer_randomize_seed", True),
+                                label="Randomize Prompt Enhancer Seed",
+                                interactive=not self.args.lock_config,
+                            )
+                            self.deepy_repetition_penalty_choice = gr.Dropdown(
+                                choices=[("Disabled", False), ("Enabled", True)],
+                                value=normalize_deepy_repetition_penalty(self.server_config.get(DEEPY_REPETITION_PENALTY_KEY, DEEPY_REPETITION_PENALTY_DEFAULT)),
+                                label="Repetition Penalty",
+                                info="Reduces repeated phrases in Prompt Enhancer and Deepy; about 10% slower.",
+                                visible=llm_tabs_visible["kv_cache"],  # the same local Qwen models
+                            )
+                        with gr.Tab("KV Cache", id="kv_cache", visible=llm_tabs_visible["kv_cache"]) as self.deepy_kv_cache_tab:
                             self.deepy_kv_cache_quantization_choice = gr.Dropdown(
                                 choices=[
                                     ("Auto", DEEPY_KV_CACHE_QUANTIZATION_AUTO), ("Disabled (BF16)", ""), ("INT8 (about half the KV-cache VRAM)", "int8"),
@@ -738,7 +855,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                             )
                             self.deepy_kv_cache_exact_choice = gr.Dropdown(
                                 choices=[
-                                    ("First page + last 1024 tokens in INT8 (recommended)", "s1r1024"), ("First page + last 256 tokens in INT8", "s1r256"),
+                                    ("First page + last 1024 tokens in INT8 (recommended)", "s1r1024"),
+                                    ("First page + last 1024 tokens in INT8, also exact after rewinds (more RAM)", "s1r1024e"), ("First page + last 256 tokens in INT8", "s1r256"),
                                     ("Last 1024 tokens in INT8, no first page", "s0r1024"), ("None (uniform quantization)", "s0r0"),
                                 ],
                                 value=deepy_kv_cache_exact_default,
@@ -746,79 +864,14 @@ class ConfigTabPlugin(WAN2GPPlugin):
                                 info="With a KV cache below INT8, which tokens keep the INT8 precision: the first page holds the system prompt, the recent tokens matter most.",
                                 visible=deepy_kv_cache_quantization_is_mixed(deepy_kv_cache_body_default),
                             )
-                            self.deepy_repetition_penalty_choice = gr.Dropdown(
-                                choices=[("Disabled", False), ("Enabled", True)],
-                                value=normalize_deepy_repetition_penalty(self.server_config.get(DEEPY_REPETITION_PENALTY_KEY, DEEPY_REPETITION_PENALTY_DEFAULT)),
-                                label="Repetition Penalty",
-                                info="Reduces repeated phrases in Prompt Enhancer and Deepy; about 10% slower.",
-                                visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS,
-                            )
-                        with gr.Row():
                             self.deepy_kept_kv_caches_choice = gr.Dropdown(
                                 choices=[("Disabled", 0), ("1", 1), ("2 (recommended)", 2), ("3", 3), ("4", 4)],
                                 value=normalize_deepy_kept_kv_caches(self.server_config.get(DEEPY_KEPT_KV_CACHES_KEY, DEEPY_KEPT_KV_CACHES_DEFAULT)),
                                 label="KV Caches Kept in RAM",
                                 info="How many conversations (your chat, a Showrunner production) answer without rebuilding their context when you come back to them. 64K tokens take about 1.2 GB of RAM in Q4, 2.1 GB in INT8, 4 GB in BF16.",
                             )
-                            self.deepy_route_tail_skip_choice = gr.Checkbox(
-                                value=bool(self.server_config.get(DEEPY_ROUTE_TAIL_SKIP_KEY, False)),
-                                label="Skip Low-Ranked Experts",
-                                info="Qwen3.8 Flash-Next and Qwen4: faster answers, slightly less precise. Leaves out the least important work when it is not already in VRAM.",
-                                visible=not deepy_remote_default and enhancer_enabled_value in EXPERT_STREAMING_PROMPT_ENHANCER_IDS,
-                            )
-                            self.deepy_fast_cpu_experts_choice = gr.Checkbox(
-                                value=bool(self.server_config.get(DEEPY_FAST_CPU_EXPERTS_KEY, False)),
-                                label="Faster CPU Experts",
-                                info="Qwen3.8 Flash-Next and Qwen4 on cards of 12 GB or less: the work that does not fit in VRAM runs faster on the processor (up to 1.5x on 8 GB), slightly less precise. The same question can then get different wording from one run to the next.",
-                                visible=not deepy_remote_default and enhancer_enabled_value in EXPERT_STREAMING_PROMPT_ENHANCER_IDS,
-                            )
-                    self.deepy_type_choice = gr.Dropdown(
-                        choices=[("Disabled", DEEPY_TYPE_DISABLED), ("Deepy Zero", DEEPY_TYPE_ZERO), ("Deepy Prime", DEEPY_TYPE_PRIME)],
-                        value=deepy_type_default,
-                        label="Deepy",
-                        info="Deepy Zero uses local Qwen models for focused tasks such as generation, editing and transcription. Deepy Prime plans multi-step projects, manages workspace files and can use external tools; it requires a local Qwen4 or Qwen3.8 model (Qwen4 recommended) or an external LLM.",
-                        elem_id="deepy_type_choice",
-                    )
-                    # a shared-memory PC keeps Deepy loaded (in VRAM or parked in reserved RAM): no loading mode to choose
-                    with gr.Row(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and not mmgp_runtime.shared_memory()) as self.deepy_vram_row:
-                        self.deepy_vram_mode_choice = gr.Dropdown(
-                            choices=[
-                                ("Unload from VRAM as soon as possible", DEEPY_VRAM_MODE_UNLOAD),
-                                ("Unload from VRAM if VRAM requested by another WanGP component", DEEPY_VRAM_MODE_UNLOAD_ON_REQUEST),
-                                ("Always loaded in VRAM", DEEPY_VRAM_MODE_ALWAYS_LOADED),
-                            ],
-                            value=normalize_deepy_vram_mode(self.server_config.get(DEEPY_VRAM_MODE_KEY, DEEPY_VRAM_MODE_UNLOAD)),
-                            label="Deepy VRAM Loading Mode (the longer Deepy stays in VRAM, the less time it takes Deepy to resume thinking after a gen or a user turn)",
-                        )
-                    with gr.Group(visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.deepy_context_row:
-                        with gr.Row():
-                            with gr.Column():
-                                self.deepy_context_tokens_choice = gr.Slider(
-                                    minimum=DEEPY_CONTEXT_TOKENS_MIN,
-                                    maximum=256000,
-                                    value=deepy_context_tokens_default,
-                                    step=512,
-                                    show_reset_button=False,
-                                    label=format_deepy_context_tokens_label(self.server_config.get("enhancer_enabled", 0), deepy_context_tokens_default, deepy_kv_cache_quantization_default),
-                                    info="More tokens retain more conversation and tool history, but use more VRAM.",
-                                )
-                        with gr.Row():
-                            with gr.Column(scale=1, visible=deepy_type_default != DEEPY_TYPE_DISABLED and not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS) as self.deepy_compaction_column:
-                                self.deepy_compaction_type_choice = gr.Dropdown(
-                                    choices=[("Discard Oldest Entries", DEEPY_COMPACTION_TYPE_DISCARD), (f"Summarize (recommended, {DEEPY_COMPACTION_SUMMARIZE_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_TYPE_SUMMARIZE), (f"Summarize with Thinking ({DEEPY_COMPACTION_THINKING_MIN_TOKENS:,}+ tokens)", DEEPY_COMPACTION_CHOICE_THINKING)],
-                                    value=current_compaction_choice,
-                                    label="Compaction Type When Context is Full",
-                                    info="Choose how to make room when the conversation fills the context window.",
-                                )
-                            with gr.Column(scale=1):
-                                self.deepy_fast_context_reading_choice = gr.Checkbox(
-                                    value=bool(self.server_config.get(DEEPY_FAST_CONTEXT_READING_KEY, False)),
-                                    label="Faster Context Reading",
-                                    info="With a KV cache in INT8 or below: tool results, documents and restored conversations are read up to twice as fast. Takes up to about 140 MB of VRAM while reading; the wording of answers can differ.",
-                                    visible=not deepy_remote_default and enhancer_enabled_value in QWEN_PROMPT_ENHANCER_IDS,
-                                )
-                    self.deepy_type_value = gr.HTML(value=deepy_type_default, elem_id="deepy_type_value")
                     with gr.Column(visible=deepy_type_default != DEEPY_TYPE_DISABLED) as self.deepy_options_group:
+                        gr.Markdown("### Deepy Capabilities")
                         prime_guidance_value = normalize_deepy_prime_guidance(self.server_config.get(DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_GUIDANCE_DEFAULT))
                         deepy_file_system_access = normalize_deepy_file_system_access(self.server_config.get(DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_DEFAULT))
                         access_ui, everywhere_ui = deepy_filesystem_ui_state(deepy_type_default)
@@ -857,6 +910,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                                     info="Treated as the user's standing preferences and appended to Deepy Prime's trusted system instructions.",
                                 )
                             self.deepy_skills_tab = skills_tab(gr, visible=deepy_type_default == DEEPY_TYPE_PRIME, lock_config=self.args.lock_config)
+                            shared_memory = normalize_deepy_shared_memory(self.server_config.get(DEEPY_SHARED_MEMORY_KEY, DEEPY_SHARED_MEMORY_DEFAULT)) == "enabled"
+                            self.deepy_memory_tab, self.deepy_shared_memory_choice = memory_tab(gr, visible=deepy_type_default == DEEPY_TYPE_PRIME, enabled=shared_memory, lock_config=self.args.lock_config)
                             with gr.Tab("MCP Servers", id="mcp_servers", visible=deepy_type_default == DEEPY_TYPE_PRIME) as self.deepy_mcp_servers_tab:
                                 self.deepy_prime_mcp_servers_choice = gr.Textbox(
                                     value=json.dumps(self.server_config.get(DEEPY_PRIME_MCP_SERVERS_KEY, {}), indent=2),
@@ -935,7 +990,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                                     fn=lambda value: gr.update(visible=value != DEEPY_ADVANCED_TRANSCRIPTION_DEFAULT),
                                     inputs=[self.deepy_advanced_transcription_choice], outputs=[self.deepy_transcription_terms_choice], show_progress="hidden", queue=False,
                                 )
-                        deepy_prime_tabs = [self.deepy_guidance_tab, self.deepy_skills_tab, self.deepy_mcp_servers_tab, self.deepy_python_tab, self.deepy_internet_access_tab, self.deepy_transcription_tab]
+                        deepy_prime_tabs = [self.deepy_guidance_tab, self.deepy_skills_tab, self.deepy_memory_tab, self.deepy_mcp_servers_tab, self.deepy_python_tab, self.deepy_internet_access_tab, self.deepy_transcription_tab]
                         self.deepy_type_choice.change(
                             fn=lambda value: (gr.update(selected="filesystem") if value != DEEPY_TYPE_PRIME else gr.update(), *(gr.update(visible=value == DEEPY_TYPE_PRIME) for _ in deepy_prime_tabs)),
                             inputs=[self.deepy_type_choice], outputs=[self.deepy_settings_tabs, *deepy_prime_tabs], show_progress="hidden",
@@ -945,12 +1000,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 with gr.Tab('Agents'):
                     self.mcp_webui_choice = gr.Checkbox(value=self.server_config.get('mcp_webui', False), label='Enable MCP with Web UI (requires restart)', info='Allow external agents to connect to WanGP. Off by default.')
                     self.mcp_port_choice = gr.Number(value=self.server_config.get('mcp_port', DEFAULT_PORT), precision=0, minimum=1, maximum=65535, label='MCP Server Port (requires restart)', info='--mcp-port overrides this port for the current launch.')
-                    mcp_workspace_mode = self.server_config.get('mcp_workspace_mode', 'auto')
-                    if mcp_workspace_mode == 'auto':
-                        mcp_workspace_mode = 'per_agent' if self.server_config.get('workspace_storage_mode', 'shared') == 'dedicated' else 'shared'
                     self.mcp_workspace_mode_choice = gr.Dropdown(
-                        choices=[('Use Selected Workspace (agents keep the workspace selected when they first connect)', 'shared'), ('Create a Workspace per Agent (each agent automatically gets its own workspace)', 'per_agent')],
-                        value=mcp_workspace_mode, label='MCP Agent Workspace (requires restart)',
+                        choices=[('Create a Workspace per Agent (each agent gets a dedicated folder)', 'per_agent'), ('Use Selected Workspace (agents keep the workspace selected when they first connect)', 'shared')],
+                        value=agent_workspace_mode(self.server_config), label='MCP Agent Workspace (requires restart)',
+                        info='Each new agent workspace has its own media folder, even when your workspaces use shared output folders. Existing workspaces keep their storage mode.',
                     )
                     self.mcp_workspace_visibility_choice = gr.Dropdown(
                         choices=[('Their Own Workspaces', 'own'), ('Their Own and Your Workspaces', 'own_and_user'), ('All Workspaces, Including Deepy Conversations and Other Agents', 'all')],
@@ -1100,7 +1153,6 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.deepy_kv_cache_exact_choice.input(fn=update_deepy_context_label, inputs=deepy_context_label_inputs, outputs=[self.deepy_context_tokens_choice], show_progress="hidden")
         self.deepy_kv_cache_quantization_choice.input(fn=lambda body: gr.update(visible=deepy_kv_cache_quantization_is_mixed(body)), inputs=[self.deepy_kv_cache_quantization_choice],
                                                       outputs=[self.deepy_kv_cache_exact_choice], show_progress="hidden")
-        self.enhancer_enabled_choice.input(fn=update_deepy_context_label, inputs=deepy_context_label_inputs, outputs=[self.deepy_context_tokens_choice], show_progress="hidden")
         self.deepy_context_tokens_choice.input(fn=update_deepy_context_label, inputs=deepy_context_label_inputs, outputs=[self.deepy_context_tokens_choice], show_progress="hidden")
         self.deepy_kv_cache_quantization_choice.input(fn=update_deepy_context_label, inputs=deepy_context_label_inputs, outputs=[self.deepy_context_tokens_choice], show_progress="hidden")
 
@@ -1116,8 +1168,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.enhancer_enabled_choice.input(fn=update_enhancer_quantization_choice, inputs=[self.enhancer_enabled_choice, self.enhancer_quantization_choice], outputs=[self.enhancer_quantization_choice], show_progress="hidden")
         speculative_inputs = [self.enhancer_enabled_choice, self.enhancer_quantization_choice, self.enhancer_speculative_decoding_choice, self.enhancer_speculative_tokens_choice]
         speculative_outputs = [self.enhancer_speculative_decoding_choice, self.enhancer_speculative_tokens_choice]
-        self.enhancer_enabled_choice.change(fn=update_speculative_decoding_choice, inputs=speculative_inputs, outputs=speculative_outputs, show_progress="hidden")
-        self.enhancer_quantization_choice.change(fn=update_speculative_decoding_choice, inputs=speculative_inputs, outputs=speculative_outputs, show_progress="hidden")
+        quantization_updated = self.enhancer_quantization_choice.input(fn=update_speculative_decoding_choice, inputs=speculative_inputs, outputs=speculative_outputs, show_progress="hidden")
         self.enhancer_speculative_decoding_choice.input(fn=update_speculative_decoding_choice, inputs=speculative_inputs, outputs=speculative_outputs, show_progress="hidden")
 
         def update_remote_engine_ui(deepy_engine, enhancer_quantization, deepy_type, enhancer_enabled):
@@ -1130,17 +1181,18 @@ class ConfigTabPlugin(WAN2GPPlugin):
             quantization_choices, quantization_value, quantization_visible = prompt_enhancer_quantization_ui_state(enhancer_id, quantization_after_engine_switch(enhancer_enabled, enhancer_id, enhancer_quantization))
             qwen_local = not deepy_remote and enhancer_id in QWEN_PROMPT_ENHANCER_IDS
             deepy_enabled = deepy_type != DEEPY_TYPE_DISABLED
+            tabs, loading, experts = local_llm_tabs_ui_state(enhancer_id, deepy_enabled)
             return (
                 privacy_warning(runtime_config),
                 gr.update(visible=deepy_remote),
                 gr.update(visible=ENGINE_CODEX in active), gr.update(visible=ENGINE_CLAUDE in active), gr.update(visible=ENGINE_OPENCODE in active),
                 gr.update(value=enhancer_id, visible=False), gr.update(choices=quantization_choices, value=quantization_value, label=prompt_enhancer_quantization_label(enhancer_id), visible=quantization_visible and not deepy_remote),
-                gr.update(visible=qwen_local), gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=deepy_enabled and not deepy_remote and not mmgp_runtime.shared_memory()),
-                gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled and qwen_local), gr.update(visible=deepy_enabled), gr.update(visible=qwen_local),
-                gr.update(visible=not deepy_remote and enhancer_id in EXPERT_STREAMING_PROMPT_ENHANCER_IDS),
-                gr.update(visible=not deepy_remote and enhancer_id in EXPERT_STREAMING_PROMPT_ENHANCER_IDS),
-                gr.update(visible=qwen_local),
+                gr.update(visible=qwen_local), gr.update(visible=not deepy_remote), gr.update(visible=not deepy_remote),
+                *(gr.update(visible=visible) for visible in tabs.values()),
+                gr.update(visible=loading), gr.update(visible=loading), gr.update(visible=experts), gr.update(visible=experts), gr.update(visible=tabs["kv_cache"]),
+                gr.update(visible=deepy_enabled),
                 gr.update(visible=not deepy_remote and enhancer_id == QWEN4_35B_A3B_PROMPT_ENHANCER_ID),
+                gr.update(visible=not deepy_remote and enhancer_id == QWEN38_PROMPT_ENHANCER_ID and quantization_value in ("gguf_tq1", "gguf_ptq1_25")),
             )
 
         remote_engine_state_inputs = [self.deepy_llm_engine_choice, self.enhancer_quantization_choice, self.deepy_type_choice, self.enhancer_enabled_choice]
@@ -1152,17 +1204,29 @@ class ConfigTabPlugin(WAN2GPPlugin):
             notice = deepy_onboarding_notice({**self.server_config, "prompt_enhancer_quantization": quantization, PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY: {"method": speculative_method}, DEEPY_CONTEXT_TOKENS_KEY: context_tokens, DEEPY_ENABLED_KEY: deepy_enabled, DEEPY_TYPE_KEY: deepy_kind, LLM_CONFIG_KEY: {**normalize_llm_config(self.server_config), "deepy": deepy_engine}})
             return gr.update(value=notice, visible=bool(notice))
 
-        for notice_input in (self.deepy_llm_engine_choice, self.enhancer_quantization_choice, self.enhancer_speculative_decoding_choice, self.deepy_context_tokens_choice):
-            notice_input.input(fn=update_deepy_notice, inputs=[*remote_engine_state_inputs, self.enhancer_speculative_decoding_choice, self.deepy_context_tokens_choice], outputs=[self.deepy_prime_recommendation], show_progress="hidden", queue=False)
+        notice_event = dict(fn=update_deepy_notice, inputs=[*remote_engine_state_inputs, self.enhancer_speculative_decoding_choice, self.deepy_context_tokens_choice], outputs=[self.deepy_prime_recommendation], show_progress="hidden", queue=False)
+        self.enhancer_speculative_decoding_choice.input(**notice_event)
+        self.deepy_context_tokens_choice.input(**notice_event)
+        quantization_updated.then(**notice_event)
         remote_engine_outputs = [
             self.remote_llm_warning_md, self.remote_llm_auth_md, self.codex_config_ui.group, self.claude_config_ui.group, self.opencode_config_ui.group,
             self.enhancer_enabled_choice, self.enhancer_quantization_choice,
-            self.enhancer_speculative_row, self.enhancer_decoding_row, self.enhancer_sampling_row, self.deepy_vram_row,
-            self.deepy_context_row, self.deepy_compaction_column, self.deepy_options_group, self.deepy_repetition_penalty_choice, self.deepy_route_tail_skip_choice,
-            self.deepy_fast_cpu_experts_choice, self.deepy_fast_context_reading_choice, self.deepy_qwen4_uncensored_choice,
+            self.enhancer_speculative_row, self.deepy_llm_heading, self.deepy_llm_tabs,
+            self.deepy_context_tab, self.deepy_ram_vram_tab, self.enhancer_sampling_tab, self.deepy_kv_cache_tab,
+            self.deepy_vram_mode_choice, self.deepy_reserved_ram_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_repetition_penalty_choice,
+            self.deepy_options_group,
+            self.deepy_qwen4_uncensored_choice, self.deepy_qwen38_uncensored_choice,
         ]
-        self.deepy_llm_engine_choice.input(fn=update_remote_engine_ui, inputs=remote_engine_state_inputs, outputs=remote_engine_outputs, show_progress="hidden")
-        self.deepy_type_choice.change(fn=update_remote_engine_ui, inputs=remote_engine_state_inputs, outputs=remote_engine_outputs, show_progress="hidden")
+        self.enhancer_quantization_choice.input(
+            fn=lambda value: gr.update(visible=value in ("gguf_tq1", "gguf_ptq1_25")),
+            inputs=self.enhancer_quantization_choice, outputs=self.deepy_qwen38_uncensored_choice, show_progress="hidden", queue=False,
+        )
+        # The updates that read the model, its quantization or Speculative Decoding wait for the new engine's choices: started with it, they send values it no longer offers.
+        engine_updated = self.deepy_llm_engine_choice.input(fn=update_remote_engine_ui, inputs=remote_engine_state_inputs, outputs=remote_engine_outputs, show_progress="hidden")
+        engine_updated.then(fn=None, js=SHOW_LLM_TAB_JS)
+        engine_updated.then(fn=update_deepy_context_label, inputs=deepy_context_label_inputs, outputs=[self.deepy_context_tokens_choice], show_progress="hidden")
+        engine_updated.then(fn=update_speculative_decoding_choice, inputs=speculative_inputs, outputs=speculative_outputs, show_progress="hidden").then(**notice_event)
+        self.deepy_type_choice.change(fn=update_remote_engine_ui, inputs=remote_engine_state_inputs, outputs=remote_engine_outputs, show_progress="hidden").then(fn=None, js=SHOW_LLM_TAB_JS)
 
         bind_codex_config_ui(gr, self.codex_config_ui, self.server_config, self.server_config_filename)
         bind_claude_config_ui(gr, self.claude_config_ui, self.server_config, self.server_config_filename)
@@ -1185,8 +1249,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.state,
             self.transformer_types_choices, self.show_all_model_filter_choice, self.fit_canvas_choice,
             self.attention_choice, self.sage2_first_step_precise_choice, self.generation_preview_choice, self.preload_model_policy_choice, self.clear_file_list_choice, self.multi_prompts_gen_type_choice, self.keep_intermediate_sliding_windows_choice,
-            self.display_stats_choice, self.max_frames_multiplier_choice, self.keep_resolution_on_model_switch_choice, self.enable_4k_resolutions_choice, self.checkpoints_paths_choice, self.loras_root_choice, self.save_queue_if_crash_choice,
-            self.UI_theme_choice, self.floating_generate_button_choice, self.queue_color_scheme_choice, self.process_queues_when_browser_unfocused_choice, self.prevent_power_throttling_choice, self.compute_cache_choice, self.compute_cache_path_choice,
+            self.display_stats_choice, self.max_frames_multiplier_choice, self.keep_resolution_on_model_switch_choice, self.enable_4k_resolutions_choice, self.checkpoints_paths_choice, self.loras_root_choice, self.save_queue_if_crash_choice, self.save_queue_step_by_step_choice,
+            self.UI_theme_choice, self.christmas_decorations, self.floating_generate_button_choice, self.queue_color_scheme_choice, self.process_queues_when_browser_unfocused_choice, self.prevent_power_throttling_choice, self.compute_cache_choice, self.compute_cache_path_choice,
             self.quantization_choice, self.transformer_dtype_policy_choice, self.mixed_precision_choice,
             self.text_encoder_quantization_choice, self.compile_choice,
             self.depth_anything_v2_variant_choice,
@@ -1194,16 +1258,16 @@ class ConfigTabPlugin(WAN2GPPlugin):
             self.video_profile_choice, self.image_profile_choice, self.audio_profile_choice, self.video_preload_choice, self.image_preload_choice, self.audio_preload_choice,
             self.video_preload_mode_choice, self.image_preload_mode_choice, self.audio_preload_mode_choice,
             self.postprocessor_preload_mode_choice, self.postprocessor_preload_choice,
-            self.smart_memory_pinning_choice, self.perc_reserved_mem_max_choice, self.vram_allocator_choice, self.ram_allocator_choice, self.max_reserved_loras_choice, self.keep_loras_loaded_choice, self.direct_checkpoint_reads_choice, self.keep_models_loaded_choice,
+            self.perc_reserved_mem_max_choice, self.vram_allocator_choice, self.ram_allocator_choice, self.max_reserved_loras_choice, self.keep_loras_loaded_choice, self.direct_checkpoint_reads_choice, self.keep_models_loaded_choice,
             self.llm_cpu_compute_choice, self.deepy_llm_engine_choice,
             *self.codex_config_ui.save_components,
             *self.claude_config_ui.save_components,
             *self.opencode_config_ui.save_components,
             self.enhancer_enabled_choice, self.enhancer_quantization_choice, self.enhancer_speculative_decoding_choice, self.enhancer_speculative_tokens_choice, self.enhancer_mode_choice,
             self.prompt_enhancer_temperature_choice, self.prompt_enhancer_top_p_choice, self.prompt_enhancer_randomize_seed_choice,
-            self.matanyone_version_choice, self.whisper_model_choice, self.background_removal_model_choice,
-            self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
-            self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_qwen4_uncensored_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
+            self.matanyone_version_choice, self.whisper_model_choice, self.live_voice_model_choice, self.background_removal_model_choice,
+            self.deepy_type_choice, self.deepy_vram_mode_choice, self.deepy_reserved_ram_choice, self.deepy_voice_language_choice, self.voice_mode_choice, self.deepy_allow_read_file_system_choice, self.deepy_file_system_paths_choice, self.deepy_read_everywhere_choice,
+            self.deepy_context_tokens_choice, self.deepy_kv_cache_quantization_choice, self.deepy_kv_cache_exact_choice, self.deepy_compaction_type_choice, self.deepy_repetition_penalty_choice, self.deepy_kept_kv_caches_choice, self.deepy_route_tail_skip_choice, self.deepy_fast_cpu_experts_choice, self.deepy_qwen4_uncensored_choice, self.deepy_qwen38_uncensored_choice, self.deepy_fast_context_reading_choice, self.deepy_zero_custom_system_prompt_choice, self.deepy_prime_custom_system_prompt_choice, self.deepy_prime_mcp_servers_choice, self.deepy_mcp_auto_discover_paths_choice, self.deepy_python_sandbox_choice, self.python_apps_choice, self.deepy_web_search_choice, self.deepy_shared_memory_choice, self.deepy_advanced_transcription_choice, self.deepy_transcription_terms_choice, self.civitai_api_key_choice, self.civitai_api_key_secure_choice, self.huggingface_token_choice, self.huggingface_token_secure_choice,
             self.video_container_choice, self.video_output_codec_choice, self.video_hardware_encoding_choice, self.background_video_save_choice, self.rgba_video_output_choice, self.hdr_video_crf_choice, self.image_output_codec_choice, self.audio_output_codec_choice, self.audio_stand_alone_output_codec_choice,
             self.metadata_choice, self.embed_source_images_choice,
             self.video_save_path_choice, self.image_save_path_choice, self.audio_save_path_choice, self.mesh_save_path_choice,
@@ -1224,7 +1288,10 @@ class ConfigTabPlugin(WAN2GPPlugin):
                        and all(component in form_components for component in event.inputs)
                        and all(kind in ('input', 'change') for _, kind in event.targets)]
         self.synced_form = GradioForm(self.state.value.service.forms, 'configuration', form_components, view_events=view_events)
+        # Use the saved choice on every page, even when the local form has unsaved edits.
+        self.synced_form.remote.change(fn=None, inputs=[self.synced_form.remote], js=f"snapshot => window.WanGPAppBar?.christmas(JSON.parse(snapshot).values[{self.christmas_decorations._id}])")
         processor_menus.bind(self, self.synced_form.baseline.change)
+        self.synced_form.baseline.change(fn=None, js=SHOW_LLM_TAB_JS)
         saved = self.synced_form.bind_save(
             self.apply_btn.click, lambda *values: self._save_changes(*values[:-1], overrides=values[-1]),
             inputs=[*inputs, self.overrides],
@@ -1241,6 +1308,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 self.assistant_chat_event,
             ]
         )
+        saved.then(fn=None, js="() => window.WanGPAppBar?.update()")  # Deepy Jobs follows Deepy's type
         # Server-side follow-ups chain on the saved step: Gradio fires no .then after the script-only step below.
         # App Development (Advanced) shows or hides the Apps gallery.
         saved.then(lambda: gr.update(visible=python_apps_level() != "off"), outputs=[self.apps_gallery_tab], show_progress="hidden", queue=False)
@@ -1313,8 +1381,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
         (
             transformer_types_choices, show_all_model_filter_choice, fit_canvas_choice,
             attention_choice, sage2_first_step_precise_choice, generation_preview_choice, preload_model_policy_choice, clear_file_list_choice, multi_prompts_gen_type_choice, keep_intermediate_sliding_windows_choice,
-            display_stats_choice, max_frames_multiplier_choice, keep_resolution_on_model_switch_choice, enable_4k_resolutions_choice, checkpoints_paths_choice, loras_root_choice, save_queue_if_crash_choice,
-            UI_theme_choice, floating_generate_button_choice, queue_color_scheme_choice, process_queues_when_browser_unfocused_choice, prevent_power_throttling_choice, compute_cache_choice, compute_cache_path_choice,
+            display_stats_choice, max_frames_multiplier_choice, keep_resolution_on_model_switch_choice, enable_4k_resolutions_choice, checkpoints_paths_choice, loras_root_choice, save_queue_if_crash_choice, save_queue_step_by_step_choice,
+            UI_theme_choice, christmas_decorations, floating_generate_button_choice, queue_color_scheme_choice, process_queues_when_browser_unfocused_choice, prevent_power_throttling_choice, compute_cache_choice, compute_cache_path_choice,
             quantization_choice, transformer_dtype_policy_choice, mixed_precision_choice,
             text_encoder_quantization_choice, compile_choice,
             depth_anything_v2_variant_choice,
@@ -1322,16 +1390,16 @@ class ConfigTabPlugin(WAN2GPPlugin):
             video_profile_choice, image_profile_choice, audio_profile_choice, video_preload_choice, image_preload_choice, audio_preload_choice,
             video_preload_mode_choice, image_preload_mode_choice, audio_preload_mode_choice,
             postprocessor_preload_mode_choice, postprocessor_preload_choice,
-            smart_memory_pinning_choice, perc_reserved_mem_max_choice, vram_allocator_choice, ram_allocator_choice, max_reserved_loras_choice, keep_loras_loaded_choice, direct_checkpoint_reads_choice, keep_models_loaded_choice,
+            perc_reserved_mem_max_choice, vram_allocator_choice, ram_allocator_choice, max_reserved_loras_choice, keep_loras_loaded_choice, direct_checkpoint_reads_choice, keep_models_loaded_choice,
             llm_cpu_compute_choice, deepy_llm_engine_choice,
             codex_executable_choice, codex_model_choice, codex_reasoning_effort_choice,
             claude_executable_choice, claude_model_choice, claude_reasoning_effort_choice,
             opencode_executable_choice, opencode_base_url_choice, opencode_provider_choice, opencode_model_choice, opencode_reasoning_effort_choice, opencode_config_choice,
             enhancer_enabled_choice, enhancer_quantization_choice, enhancer_speculative_decoding_choice, enhancer_speculative_tokens_choice, enhancer_mode_choice,
             prompt_enhancer_temperature_choice, prompt_enhancer_top_p_choice, prompt_enhancer_randomize_seed_choice,
-            matanyone_version_choice, whisper_model_choice, background_removal_model_choice,
-            deepy_type_choice, deepy_vram_mode_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
-            deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_cpu_experts_choice, deepy_qwen4_uncensored_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
+            matanyone_version_choice, whisper_model_choice, live_voice_model_choice, background_removal_model_choice,
+            deepy_type_choice, deepy_vram_mode_choice, deepy_reserved_ram_choice, deepy_voice_language_choice, voice_mode_choice, deepy_allow_read_file_system_choice, deepy_file_system_paths_choice, deepy_read_everywhere_choice,
+            deepy_context_tokens_choice, deepy_kv_cache_quantization_choice, deepy_kv_cache_exact_choice, deepy_compaction_type_choice, deepy_repetition_penalty_choice, deepy_kept_kv_caches_choice, deepy_route_tail_skip_choice, deepy_fast_cpu_experts_choice, deepy_qwen4_uncensored_choice, deepy_qwen38_uncensored_choice, deepy_fast_context_reading_choice, deepy_zero_custom_system_prompt_choice, deepy_prime_custom_system_prompt_choice, deepy_prime_mcp_servers_choice, deepy_mcp_auto_discover_paths_choice, deepy_python_sandbox_choice, python_apps_choice, deepy_web_search_choice, deepy_shared_memory_choice, deepy_advanced_transcription_choice, deepy_transcription_terms_choice, civitai_api_key_choice, civitai_api_key_secure_choice, huggingface_token_choice, huggingface_token_secure_choice,
             video_container_choice, video_output_codec_choice, video_hardware_encoding_choice, background_video_save_choice, rgba_video_output_choice, hdr_video_crf_choice, image_output_codec_choice, audio_output_codec_choice, audio_stand_alone_output_codec_choice,
             metadata_choice, embed_source_images_choice,
             save_path_choice, image_save_path_choice, audio_save_path_choice, mesh_save_path_choice,
@@ -1365,7 +1433,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
         qwen_local = not deepy_remote and enhancer_enabled_choice in QWEN_PROMPT_ENHANCER_IDS
 
         if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_PROMPT_ENHANCER_ID and enhancer_quantization_choice not in QWEN38_QUANTIZATIONS:
-            error = "Qwen3.8-27B is available only as GGUF. Select GGUF Q2, Q3, Q4, or a Bonsai PTQ1_0 as the Qwen LLM quantization."
+            error = "Qwen3.8-27B is available only as GGUF. Select GGUF Q2, Q3, Q4, Loyal TQ1_0 or Bonsai PTQ1_0 as the Qwen LLM quantization."
             gr.Info(f"Configuration was not saved: {error}")
             return f"<div style='color:red; text-align:center;'>Configuration was not saved: {error}</div>", *[gr.update()]*9
         if not deepy_remote and int(enhancer_enabled_choice) == QWEN38_9B_PROMPT_ENHANCER_ID and enhancer_quantization_choice not in ("gguf", "gguf_q8"):
@@ -1466,7 +1534,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "video_preload_in_VRAM": video_preload_choice, "image_preload_in_VRAM": image_preload_choice, "audio_preload_in_VRAM": audio_preload_choice,
             "video_preload_mode": video_preload_mode_choice, "image_preload_mode": image_preload_mode_choice, "audio_preload_mode": audio_preload_mode_choice,
             processor_memory.MODE_KEY: postprocessor_preload_mode_choice, processor_memory.PRELOAD_KEY: int(postprocessor_preload_choice),
-            "smart_memory_pinning": smart_memory_pinning_choice, "perc_reserved_mem_max": perc_reserved_mem_max_choice, "vram_allocator": vram_allocator_choice, RAM_ALLOCATOR_KEY: ram_allocator_choice,
+            "perc_reserved_mem_max": perc_reserved_mem_max_choice, "vram_allocator": vram_allocator_choice, RAM_ALLOCATOR_KEY: ram_allocator_choice,
             "llm_cpu_compute": llm_cpu_compute_choice,
             "vae_config": vae_config_choice,
             "mixed_precision": mixed_precision_choice, "metadata_type": metadata_choice,
@@ -1475,6 +1543,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "multi_prompts_gen_type": prompt_parser.normalize_multi_prompts_mode(multi_prompts_gen_type_choice, default=prompt_parser.DEFAULT_MULTI_PROMPTS_MODE),
             "keep_intermediate_sliding_windows": keep_intermediate_sliding_windows_choice,
             "preload_model_policy": preload_model_policy_choice, "UI_theme": UI_theme_choice,
+            "christmas_decorations": christmas_decorations,
             "floating_generate_button": floating_generate_button_choice,
             "fit_canvas": fit_canvas_choice,
             LLM_CONFIG_KEY: llm_config_choice,
@@ -1482,6 +1551,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "matanyone_version": matanyone_version_choice,
             REMBG_MODEL_KEY: background_removal_model_choice,
             WHISPER_MODEL_KEY: whisper_model_choice,
+            LIVE_VOICE_MODEL_KEY: live_voice_model_choice,
             DEEPY_ENABLED_KEY: normalize_deepy_enabled(deepy_enabled_choice),
             DEEPY_TYPE_KEY: normalize_deepy_type(deepy_type_choice),
             DEEPY_VOICE_LANGUAGE_KEY: normalize_deepy_voice_language(deepy_voice_language_choice),
@@ -1503,6 +1573,7 @@ class ConfigTabPlugin(WAN2GPPlugin):
             "checkpoints_paths": checkpoints_paths,
             "loras_root": loras_root_choice,
             "save_queue_if_crash": save_queue_if_crash_choice,
+            queue_tasks.CONFIG_KEY: int(save_queue_step_by_step_choice),
             "queue_color_scheme": queue_color_scheme_choice,
             gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY: process_queues_when_browser_unfocused_choice,
             "prevent_power_throttling": prevent_power_throttling_choice,
@@ -1530,6 +1601,8 @@ class ConfigTabPlugin(WAN2GPPlugin):
                 DEEPY_QWEN4_UNCENSORED_KEY: bool(deepy_qwen4_uncensored_choice),
                 DEEPY_FAST_CONTEXT_READING_KEY: bool(deepy_fast_context_reading_choice),
             })
+            if enhancer_quantization_choice in ("gguf_tq1", "gguf_ptq1_25"):
+                new_server_config[DEEPY_QWEN38_UNCENSORED_KEY] = bool(deepy_qwen38_uncensored_choice)
         if deepy_enabled_choice:
             new_server_config[DEEPY_ALLOW_READ_FILE_SYSTEM_KEY] = normalize_deepy_file_system_access(deepy_allow_read_file_system_choice)
             if deepy_type_choice == DEEPY_TYPE_ZERO:
@@ -1542,12 +1615,14 @@ class ConfigTabPlugin(WAN2GPPlugin):
                     DEEPY_PYTHON_SANDBOX_KEY: normalize_deepy_python_sandbox(deepy_python_sandbox_choice),
                     PYTHON_APPS_KEY: normalize_python_apps({**normalize_python_apps(old_server_config.get(PYTHON_APPS_KEY)), "development": python_apps_choice}),
                     DEEPY_WEB_SEARCH_KEY: normalize_deepy_web_search(deepy_web_search_choice),
+                    DEEPY_SHARED_MEMORY_KEY: normalize_deepy_shared_memory(deepy_shared_memory_choice),
                     DEEPY_ADVANCED_TRANSCRIPTION_KEY: normalize_deepy_advanced_transcription(deepy_advanced_transcription_choice),
                     DEEPY_TRANSCRIPTION_TERMS_KEY: str(deepy_transcription_terms_choice or "").strip(),
                     **civitai_config_update,
                 })
             if not deepy_remote:
                 new_server_config[DEEPY_VRAM_MODE_KEY] = normalize_deepy_vram_mode(deepy_vram_mode_choice)
+                new_server_config[DEEPY_RESERVED_RAM_KEY] = normalize_deepy_reserved_ram(deepy_reserved_ram_choice)
             if qwen_local:
                 new_server_config.update({
                     DEEPY_CONTEXT_TOKENS_KEY: normalize_deepy_context_tokens(deepy_context_tokens_choice),
@@ -1609,15 +1684,16 @@ class ConfigTabPlugin(WAN2GPPlugin):
             'workspace_storage_mode', 'workspaces_dir', 'mcp_workspace_mode', 'mcp_port', 'mcp_webui', 'mcp_workspace_visibility', 'mcp_visual_inspection',
             VOICE_MODE_KEY,
             DEEPY_VOICE_LANGUAGE_KEY,
+            LIVE_VOICE_MODEL_KEY,
             "attention_mode", "sage2_first_step_precise", "vae_config", "boost", "int8_kernels", "fp8_kernels", "kernel_precision", "inputs_chunker", "save_path", "image_save_path", "audio_save_path", "mesh_save_path",
             "metadata_type", "clear_file_list", "multi_prompts_gen_type", "keep_intermediate_sliding_windows", "fit_canvas", "depth_anything_v2_variant",
             "notification_sound_enabled", "notification_sound_volume", *notifications.CONFIG_KEYS, "audio_processors", "temporal_upsamplers", "spatial_upsamplers", "matanyone_version", REMBG_MODEL_KEY,
             "prompt_enhancer_temperature", "prompt_enhancer_top_p", "prompt_enhancer_randomize_seed", "prompt_enhancer_quantization", PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, "enhancer_mode",
-            DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CPU_EXPERTS_KEY, DEEPY_QWEN4_UNCENSORED_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY,
+            DEEPY_ENABLED_KEY, DEEPY_TYPE_KEY, DEEPY_VRAM_MODE_KEY, DEEPY_RESERVED_RAM_KEY, DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, DEEPY_CONTEXT_TOKENS_KEY, DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_ROUTE_TAIL_SKIP_KEY, DEEPY_FAST_CPU_EXPERTS_KEY, DEEPY_QWEN4_UNCENSORED_KEY, DEEPY_QWEN38_UNCENSORED_KEY, DEEPY_FAST_CONTEXT_READING_KEY, DEEPY_COMPACTION_TYPE_KEY, DEEPY_COMPACTION_THINKING_KEY, DEEPY_REPETITION_PENALTY_KEY, DEEPY_KEPT_KV_CACHES_KEY, DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY, DEEPY_PRIME_MCP_SERVERS_KEY, DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY, PYTHON_APPS_KEY, DEEPY_ADVANCED_TRANSCRIPTION_KEY, DEEPY_TRANSCRIPTION_TERMS_KEY, DEEPY_SHARED_MEMORY_KEY,
             LLM_CONFIG_KEY,
             "max_frames_multiplier", "display_stats", "keep_resolution_on_model_switch", "enable_4k_resolutions", "max_reserved_loras", "keep_loras_loaded", "direct_checkpoint_reads", "video_output_codec", "video_hardware_encoding", "background_video_save", "hdr_video_crf", "video_container",
-            "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash",
-            "UI_theme", "floating_generate_button", "queue_color_scheme", gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, "prevent_power_throttling",
+            "embed_source_images", "image_output_codec", "audio_output_codec", "audio_stand_alone_output_codec", "checkpoints_paths", "loras_root", "save_queue_if_crash", queue_tasks.CONFIG_KEY,
+            "UI_theme", "christmas_decorations", "floating_generate_button", "queue_color_scheme", gradio_queue_focus_patch.FOCUS_QUEUE_SERVER_CONFIG_KEY, "prevent_power_throttling",
             COMPUTE_CACHE_KEY, COMPUTE_CACHE_PATH_KEY, media_cache.CONFIG_KEY,
         ]
 
@@ -1644,14 +1720,16 @@ class ConfigTabPlugin(WAN2GPPlugin):
         self.set_global("transformer_dtype_policy", new_server_config["transformer_dtype_policy"])
         self.set_global("transformer_types", new_server_config["transformer_types"])
         set_deepy_runtime_config(self.server_config, self.server_config_filename)
+        if DEEPY_TYPE_KEY in changes or DEEPY_ENABLED_KEY in changes:
+            publications.changed()  # every open page shows or hides its button
         if needs_reload: self.set_global("reload_needed", True)
 
-        enhancer_runtime_changed = LLM_CONFIG_KEY in changes or "enhancer_enabled" in changes or "prompt_enhancer_quantization" in changes or DEEPY_KV_CACHE_QUANTIZATION_KEY in changes or DEEPY_ROUTE_TAIL_SKIP_KEY in changes or DEEPY_FAST_CPU_EXPERTS_KEY in changes or DEEPY_QWEN4_UNCENSORED_KEY in changes or DEEPY_FAST_CONTEXT_READING_KEY in changes or DEEPY_ENABLED_KEY in changes or DEEPY_VRAM_MODE_KEY in changes
+        enhancer_runtime_changed = LLM_CONFIG_KEY in changes or "enhancer_enabled" in changes or "prompt_enhancer_quantization" in changes or DEEPY_KV_CACHE_QUANTIZATION_KEY in changes or DEEPY_ROUTE_TAIL_SKIP_KEY in changes or DEEPY_FAST_CPU_EXPERTS_KEY in changes or DEEPY_QWEN4_UNCENSORED_KEY in changes or DEEPY_QWEN38_UNCENSORED_KEY in changes or DEEPY_FAST_CONTEXT_READING_KEY in changes or DEEPY_ENABLED_KEY in changes or DEEPY_VRAM_MODE_KEY in changes
         deepy_type_changed = DEEPY_TYPE_KEY in changes
         deepy_prime_mcp_servers_changed = DEEPY_PRIME_MCP_SERVERS_KEY in changes or DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY in changes or PYTHON_APPS_KEY in changes  # Prime's tools change: the app actions of wangp_python
         deepy_file_access_changed = any(key in changes for key in (DEEPY_ALLOW_READ_FILE_SYSTEM_KEY, DEEPY_FILE_SYSTEM_PATHS_KEY, DEEPY_READ_EVERYWHERE_KEY, "save_path", "image_save_path", "audio_save_path", "mesh_save_path"))
         speculative_decoding_changed = PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY in changes
-        enhancer_profile_changed = "profile" in changes or "video_profile" in changes or "llm_cpu_compute" in changes
+        enhancer_profile_changed = "profile" in changes or "video_profile" in changes or "llm_cpu_compute" in changes or DEEPY_RESERVED_RAM_KEY in changes
         chat_event_update = gr.update()
         if enhancer_runtime_changed:
             session = get_or_create_assistant_session(state)

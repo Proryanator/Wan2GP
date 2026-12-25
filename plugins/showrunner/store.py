@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -13,20 +14,32 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
+from shared.utils.file_moves import write_synced
+
 from . import production as model
 
 DOCUMENT = "production.json"
 HISTORY_LIMIT = 200  # revisions kept for undo
-FOLDERS = ("media", "cache", "exports", "history", "session", "versions")
+SESSION = "session"  # the showrunner's conversation with Deepy, and Deepy's own working files
+FOLDERS = ("media", "cache", "exports", "history", SESSION, "versions")
 
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:32].rstrip("-") or "production"
 
 
+def _read_document(data: bytes) -> dict:
+    def restore_inspection(record):
+        # Older video inspections saved an omitted endpoint as Infinity beside the actual end time.
+        if record.get("requested_end_s") == math.inf:
+            record["requested_end_s"] = record.get("end_s")
+        return record
+    return json.loads(data, object_hook=restore_inspection if b"Infinity" in data else None)
+
+
 def _write_json(path: Path, payload: Any) -> None:
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=1, ensure_ascii=False), encoding="utf-8")
+    write_synced(temporary, json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8"))  # on disk before it replaces the previous version
     for attempt in range(40):  # Windows refuses to replace a file another process has open, for as long as it reads it: an antivirus, a search index, a backup
         try:
             os.replace(temporary, path)
@@ -59,7 +72,7 @@ def rename_templates(folder: str | os.PathLike, renames: dict[str, str]) -> int:
     root = Path(os.path.expanduser(config.get("productions_root") or Path(folder) / "productions"))
     for production in (path for path in root.iterdir() if (path / DOCUMENT).is_file()) if root.is_dir() else ():
         for path in (production / DOCUMENT, *(production / "versions").glob("*.json"), *(production / "history").glob("*.json")):
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = _read_document(path.read_bytes())
             if (new := renamed(payload)) != payload:
                 _write_json(path, new)
                 count += 1
@@ -71,13 +84,34 @@ def _media_settings(settings: dict[str, Any], convert: Callable[[str], str]) -> 
     return {key: one(value) if key in model.MEDIA_SETTINGS else value for key, value in settings.items()}
 
 
+def document_strings(value: Any):
+    """Every string of a document, at any depth."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from document_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from document_strings(item)
+    elif isinstance(value, str):
+        yield value
+
+
+def _replace_strings(value: Any, replacements: dict[str, str]) -> Any:
+    """The document with the strings that equal a key of replacements replaced by its value."""
+    if isinstance(value, dict):
+        return {key: _replace_strings(item, replacements) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_replace_strings(item, replacements) for item in value]
+    return replacements.get(value, value) if isinstance(value, str) else value
+
+
 class Production:
     """One production folder. Every change goes through apply(), under the production's lock."""
 
     def __init__(self, store: "ProductionStore", folder: Path):
         self.store, self.folder = store, folder
         self.lock = threading.RLock()
-        self.doc = model.normalize(json.loads((folder / DOCUMENT).read_text(encoding="utf-8")))
+        self.doc = model.normalize(_read_document((folder / DOCUMENT).read_bytes()))
         self.doc["id"] = folder.name
         for shot in self.doc["shots"]:  # takes recorded before their settings were kept relative
             for take in shot["takes"]:
@@ -107,7 +141,7 @@ class Production:
         path = self.resolve(item.get("snapshot")) if item.get("snapshot") else self.folder / "history" / f"{int(item.get('revision') or -1):06d}.json"
         if path is None or not path.is_file():
             raise model.OperationError("This version was assembled before versions kept their state, and the undo history no longer holds it.")
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = _read_document(path.read_bytes())
         return model.normalize(doc.get("doc", doc) if "ops" in doc else doc)
 
     def apply(self, ops: list[dict[str, Any]], *, by: str = "user", base_revision: int | None = None, record: bool = True) -> list[dict[str, Any]]:
@@ -139,7 +173,7 @@ class Production:
             files = sorted((self.folder / "history").glob("*.json"))
             if not files:
                 return None
-            entry = json.loads(files[-1].read_text(encoding="utf-8"))
+            entry = _read_document(files[-1].read_bytes())
             files[-1].unlink()
             self.undone = {"by": entry.get("by"), "ops": entry.get("ops", [])}  # what the page tells the user it undid
             self._redo.append(copy.deepcopy(self.doc))
@@ -173,13 +207,35 @@ class Production:
             return str(path)
 
     def adopt(self, path: str | os.PathLike) -> str:
-        """The document path of a file the production uses: a file outside its folder (an agent's documents, another workspace) is copied into
-        media/imports first, so that a duplicated, moved or archived production keeps everything it uses."""
+        """The document path of a file the production uses: a file outside its folder (an agent's documents, another workspace) or in the
+        showrunner's session (its own working files, which a new conversation takes away) is copied into media/imports first, so that a
+        duplicated, moved or archived production keeps everything it uses."""
         relative = self.rel(path)
-        if not Path(relative).is_absolute():
+        if not Path(relative).is_absolute() and not relative.startswith(f"{SESSION}/"):
             return relative
         from .media import import_file
         return self.rel(import_file(path, self.folder / "media" / "imports"))
+
+    def keep_session_files(self) -> dict[str, str]:
+        """Before the showrunner's session goes (a new conversation takes it away, a duplicate or an export leaves it behind): the files of the session
+        that the production uses, in its document, its versions' saved states or its undo history, are copied into media/imports, and those places
+        name the copies. Returns {session path: copy} (productions made before adopt copied the session's files kept such links)."""
+        from .media import import_file
+        with self.lock:
+            saved = [(path, data) for name in ("versions", "history") for path in sorted((self.folder / name).glob("*.json")) if b'"session/' in (data := path.read_bytes())]
+            states = [(path, _read_document(data)) for path, data in saved]
+            used = sorted({value for state in [self.doc, *(state for _, state in states)] for value in document_strings(state) if value.startswith(f"{SESSION}/") and (self.folder / value).is_file()})
+            if not used:
+                return {}
+            copies = {path: self.rel(import_file(self.folder / path, self.folder / "media" / "imports")) for path in used}
+            for path, state in states:
+                _write_json(path, _replace_strings(state, copies))
+            self.doc = _replace_strings(self.doc, copies)
+            self.doc["revision"] += 1
+            self.save()
+            revision = self.doc["revision"]
+        self.store.publish({"type": "doc", "production": self.id, "revision": revision, "by": "system", "ops": ["keep_session_files"]})
+        return copies
 
     def resolve(self, path: str | None) -> Path | None:
         if not path:
@@ -273,8 +329,9 @@ class ProductionStore:
     def duplicate(self, production_id: str, title: str | None = None, doc: dict[str, Any] | None = None) -> Production:
         """A copy of the production (doc: from that state of it, such as one of its versions), with its media; the showrunner starts afresh."""
         source = self.get(production_id)
+        copies = source.keep_session_files()  # the copy leaves the showrunner's session behind
         with source.lock:
-            doc = copy.deepcopy(doc) if doc is not None else source.snapshot()
+            doc = _replace_strings(doc, copies) if doc is not None else source.snapshot()
         copy_ = self.create(title or f"{doc['title']} (copy)", doc["brief"]["kind"])
         for name in ("media", "cache"):  # cache: the posters and filmstrips of the takes
             shutil.copytree(source.folder / name, copy_.folder / name, dirs_exist_ok=True)
@@ -294,6 +351,7 @@ class ProductionStore:
         """The production as one .zip, to keep or to open in another WanGP (import_zip): its document, media, versions with their saved states,
         exports and posters. As in a duplicate, the showrunner's conversation and the undo history stay behind."""
         source = self.get(production_id)
+        source.keep_session_files()  # the .zip leaves the showrunner's session behind
         doc = source.snapshot()
         with zipfile.ZipFile(target, "w", allowZip64=True) as archive:
             for item in doc["deliverables"]:  # versions older than saved states travel with their state from the undo history
@@ -314,7 +372,7 @@ class ProductionStore:
         with zipfile.ZipFile(path) as archive:
             if DOCUMENT not in archive.namelist():
                 raise ValueError("This .zip is not a Showrunner production: it has no production.json.")
-            doc = json.loads(archive.read(DOCUMENT).decode("utf-8"))
+            doc = _read_document(archive.read(DOCUMENT))
             if not isinstance(doc, dict) or not isinstance(doc.get("brief"), dict):
                 raise ValueError("Its production.json is not a Showrunner production.")
             production = self.create(str(doc.get("title") or "Imported production")[:80], str((doc.get("brief") or {}).get("kind") or "free"))

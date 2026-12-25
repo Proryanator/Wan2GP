@@ -33,6 +33,19 @@ def resolution(brief: dict[str, Any]) -> str:
     return RESOLUTIONS[brief["aspect"]][brief["resolution"]]
 
 
+MOCKUP_SIDE = 480  # about the short side of a mock-up clip, which holds no detail (a shot staged in 3D is filmed following one)
+
+
+def mockup_size(resolution: str) -> list[int]:
+    """The size of the mock-up clip of shots rendered at `resolution`: exactly its shape, as a model gives a take the shape of the clip it follows, in multiples of 16, its
+    short side the nearest to MOCKUP_SIDE."""
+    width, height = (int(side) for side in resolution.split("x"))
+    unit = math.gcd(width, height)
+    step = math.lcm(*(16 // math.gcd(16, side // unit) for side in (width, height)))  # the smallest size of that shape on the grid of 16 is step times its reduced shape
+    count = min(range(1, unit // step + 1), key=lambda count: (abs(min(width, height) // unit * step * count - MOCKUP_SIDE), -count))
+    return [width // unit * step * count, height // unit * step * count]
+
+
 def tier_name(brief: dict[str, Any], final: bool = False) -> str:
     """The resolution a video shot renders at: the draft's, when the brief has one, until the shot is shot final."""
     return brief["resolution"] if final or not brief.get("draft_resolution") else brief["draft_resolution"]
@@ -63,7 +76,8 @@ def normalize(doc: dict[str, Any]) -> dict[str, Any]:
     brief = doc.setdefault("brief", {})
     for key, value in {"kind": "free", "text": "", "song": None, "script": "", "references": [], "duration_s": None, "aspect": "16:9", "resolution": "720p", "draft_resolution": None,
                        "style_tags": [], "style": "", "pacing": 0, "language": "en", "plan_first": True, "budget_minutes": None, "templates": {},
-                       "read_other_productions": True, "review_before_edit": False, "shot_min_s": None, "shot_max_s": None, "voices_from_model": False,
+                       "read_other_productions": True, "review_before_edit": False, "user_checks_takes": False, "shot_min_s": None, "shot_max_s": None, "voices_from_model": False,
+                       "screenplay_3d": False,  # the shots are staged in 3D first (their blocking, camera moves and cuts), then filmed following that mock-up
                        "group_renders": True, "render_min_s": RENDER_MIN_S, "render_max_s": None,  # a remake's renders: shots join until one lasts render_min_s, up to render_max_s or its template's window
                        "song_voices": []}.items():  # who sings the song the showrunner composes, first heard first: cast ids (song models take no voice)
         brief.setdefault(key, copy.deepcopy(value))
@@ -90,7 +104,8 @@ def normalize(doc: dict[str, Any]) -> dict[str, Any]:
         normalize_shot(shot)
         shot["cast"] = cast_ids(doc, shot["cast"])
     edit = doc.setdefault("edit", {})
-    for key, value in {"audio_mode": "song" if brief["kind"] == "music_video" else "clips", "audio_tracks": [], "subtitles": [], "overlays": [], "fps": None, "level_voices": False, "song_subtitles": False}.items():  # song_subtitles: a song cut's lyrics as a subtitle track, only on request
+    for key, value in {"audio_mode": "song" if brief["kind"] == "music_video" else "clips", "audio_tracks": [], "subtitles": [], "overlays": [], "fps": None, "level_voices": False, "song_subtitles": False,
+                       "frame": ""}.items():  # song_subtitles: a song cut's lyrics as a subtitle track, only on request; frame: the shape the export is cropped to ("2.39:1"), "" as shot
         edit.setdefault(key, copy.deepcopy(value))
     for overlay in edit["overlays"]:
         for key, value in {"text": "", "subtitle": "", "style": "", "design": "", "start_s": 0.0, "end_s": 3.0, "fade_s": 0.5, "by": "user"}.items():
@@ -98,6 +113,7 @@ def normalize(doc: dict[str, Any]) -> dict[str, Any]:
     doc.setdefault("deliverables", [])
     doc.setdefault("archived", False)  # hidden from the home grid, everything kept
     doc.setdefault("bin", [])
+    doc.setdefault("ideas", [])  # the showrunner's suggestions for a shot or a cast member, waiting for the user to take or drop them
     doc.setdefault("log", [])
     doc.setdefault("director", {}).setdefault("state", "idle")
     doc.setdefault("budget", {}).setdefault("gpu_seconds", 0.0)
@@ -111,9 +127,10 @@ def normalize_shot(shot: dict[str, Any]) -> dict[str, Any]:
     for key, value in {"title": "", "section": "", "intent": "", "camera": "", "cast": [], "dialogue": [], "duration_s": 5.0, "audio_slice": None, "generation": {},
                        "status": "planned", "locked": False, "included": True, "takes": [], "chosen_take": None, "trim": [0.0, None], "speed": 1.0, "sound": True,
                        "transition": {"type": "cut", "duration_s": 0.0}, "notes": "", "updated_by": "", "updated_rev": 0, "cut_extra_words": True, "line_cut": None,
-                       "rendering_with": None, "continues": False, "start_from": None, "end_on": None, "audio_part": None}.items():  # rendering_with: the shot whose render renders this one too, while it runs
+                       "rendering_with": None, "continues": False, "start_from": None, "end_on": None, "audio_part": None, "motion": "", "staged": False}.items():  # rendering_with: the shot whose render renders this one too, while it runs
         # continues: the shot goes on from the one before it in the edit; start_from / end_on: {shot, at: start|end}, a frame of another shot's take as its first or last frame
         # audio_part: [start_s, end_s | None], the seconds of its own audio_guide a part of a split shot plays (None: all of it)
+        # motion: the user's words on what moves and how the camera moves, for a production staged in 3D; staged: its settings are its staging's (its mock-up clip, prompt, references and length)
         shot.setdefault(key, copy.deepcopy(value))
     generation = shot["generation"]
     generation.setdefault("template", "gen_video")
@@ -268,26 +285,26 @@ def shot_prompt(shot: dict[str, Any]) -> str:
     return str(shot["generation"].get("settings", {}).get("prompt", "") or "")
 
 
-_QUOTED_CLAUSE = re.compile(r"""[^.;!?]*(?<!\w)['"\u201c\u2018\u00ab][^'"\u201d\u2019\u00bb\n]{2,}?['"\u201d\u2019\u00bb](?!\w)[^.;!?]*[.;!?]?""")
-
-
-def without_quoted_words(text: str) -> str:
-    """A text without the clauses that quote someone's words: a model that voices its prompt says them, whoever they were written for."""
-    return _QUOTED_CLAUSE.sub("", text).strip(" ;,")
-
-
-def compiled_prompt(doc: dict[str, Any], shot: dict[str, Any], lip_sync: bool = True) -> str:
-    """A shot's prompt from what the user wrote on its card and in the brief, for a shot rendered without the showrunner: no language model rewrites it. Empty until the shot says what happens.
-    lip_sync: its speakers follow a recording, and the prompt asks for it. Off, its model says what the prompt quotes, so the cast's quoted words stay out."""
+def compiled_prompt(doc: dict[str, Any], shot: dict[str, Any], lip_sync: bool = True, spoken_line=None) -> str:
+    """The shot written by hand, with the selected model's treatment of cast descriptions and recorded speech."""
     if not str(shot.get("intent") or "").strip():
         return ""
     members = {member["id"]: member for member in doc["cast"]}
     shown = [members[cast_id] for cast_id in shot.get("cast") or [] if cast_id in members]
     speakers = {line.get("speaker") for line in shot.get("dialogue") or []}
     look = ", ".join(str(item).strip() for item in [*(doc["brief"].get("style_tags") or []), doc["brief"].get("style")] if str(item or "").strip())
-    described = lambda member: member["description"] if lip_sync else without_quoted_words(member["description"])
-    parts = [shot["intent"], shot.get("camera"), *(f"{member['name']}: {described(member)}" for member in shown if member.get("description") and described(member)),
-             *(f"{member['name']} is speaking with natural lip movements synchronized" for member in shown if lip_sync and member["id"] in speakers), look]
+    parts = [shot["intent"], shot.get("motion"), shot.get("camera")]
+    for member in shown:
+        description = member.get("description") or ""
+        if spoken_line and not lip_sync:
+            description = spoken_line.description(description)
+        if description:
+            parts.append(f"{member['name']}: {description}")
+    if lip_sync:
+        for member in shown:
+            if member["id"] in speakers:
+                parts.append(spoken_line.lip_sync(member["name"]) if spoken_line else f"{member['name']} is speaking")
+    parts.append(look)
     return " ".join(f"{part.strip().rstrip('.')}." for part in parts if str(part or "").strip())
 
 
@@ -380,6 +397,11 @@ def take_length(doc: dict[str, Any], shot: dict[str, Any]) -> float:
     return length
 
 
+def follows_recording(take: dict[str, Any]) -> bool:
+    """Whether the take followed a recording. Cast samples guide the voice and carry no timing."""
+    return bool((take.get("settings") or {}).get("audio_guide")) and not take.get("voice_references")
+
+
 def cut_lines(doc: dict[str, Any]) -> list[str]:
     """Lines driving a shot's lips that are longer than what the cut plays of the shot: their end is lost."""
     played = {item["shot"]: item["duration_s"] for item in timeline(doc)}
@@ -387,7 +409,7 @@ def cut_lines(doc: dict[str, Any]) -> list[str]:
     for shot in doc["shots"]:
         take = chosen_take(shot)
         spoken = sum(float(line.get("duration_s") or 0.0) for line in spoken_lines(doc, shot))
-        if shot.get("included", True) and take and (take.get("settings") or {}).get("audio_guide") and spoken > played.get(shot["id"], 0.0) + 0.05:
+        if shot.get("included", True) and take and follows_recording(take) and spoken > played.get(shot["id"], 0.0) + 0.05:
             found.append(f"Shot {shot['id']} plays {played[shot['id']]:.2f} s and its line lasts {spoken:.2f} s: the end of the line is cut. Set its `trim` to hold the whole line (take it again if the take is too short).")
         elif shot.get("included", True) and take and spoken and played.get(shot["id"], 9.0) < 2.0:
             found.append(f"Shot {shot['id']} plays only {played[shot['id']]:.2f} s for its line: too short to register. Follow it with a silent reaction shot, or set a longer `trim` after `transcribe_media` shows that part of the take says nothing.")
@@ -624,7 +646,7 @@ def song_drift(doc: dict[str, Any]) -> list[str]:
             away.append((shot["id"], shot["audio_slice"][0] + _trim_of(shot)[0] - start - item["start_s"]))
         if has_lips(doc, shot) and float(shot["duration_s"]) > shot["audio_slice"][1] - shot["audio_slice"][0] + 0.1:
             longer.append(shot["id"])
-        if (take.get("settings") or {}).get("audio_guide") and not shot.get("audio_slice"):
+        if follows_recording(take) and not shot.get("audio_slice"):
             spoken.append(shot["id"])
         if abs(item["duration_s"] - float(shot["duration_s"])) > 0.1 and not away:  # the shots before the first one away from its part
             short.append(f"{shot['id']} plays {item['duration_s']:.2f} s of its planned {float(shot['duration_s']):.2f} s")
@@ -658,7 +680,7 @@ def singing_without_song(doc: dict[str, Any]) -> list[str]:
         return []
     def driven(shot):  # a take by what it was made with, a shot still to shoot by what it asks
         take = chosen_take(shot)
-        return bool((take.get("settings") or {}).get("audio_guide")) if take else bool(shot.get("audio_slice") or (shot["generation"].get("settings") or {}).get("audio_guide"))
+        return follows_recording(take) if take else bool(shot.get("audio_slice") or (shot["generation"].get("settings") or {}).get("audio_guide"))
     found = [shot["id"] for shot in doc["shots"] if shot.get("included", True) and shot.get("cast") and re.search(r"\bsing(s|ing)?\b", shot_prompt(shot), re.IGNORECASE) and not driven(shot)]
     if not found:
         return []
@@ -669,7 +691,7 @@ def planned_length(shot: dict[str, Any]) -> float:
     """How long a shot without a take will play: its planned length, or less when someone it shows speaks, as the shot ends after the line (about 0.37 s a word until the line is spoken)."""
     planned = float(shot.get("duration_s") or 0.0)
     lines = [line for line in shot.get("dialogue") or [] if line.get("line") and line.get("speaker") in (shot.get("cast") or [])]
-    if not lines or not planned or (shot.get("generation") or {}).get("settings", {}).get("audio_guide") and not shot.get("audio_slice"):  # a shot given audio plays all of it
+    if not lines or not planned or shot.get("staged") or (shot.get("generation") or {}).get("settings", {}).get("audio_guide") and not shot.get("audio_slice"):  # a shot staged in 3D or given audio plays all of it
         return planned
     spoken = sum(float(line.get("duration_s") or 0.37 * len(_lyric_words(line["line"]))) for line in lines)
     return min(planned, spoken + BETWEEN_LINES * (len(lines) - 1) + AFTER_LINE)
@@ -828,6 +850,15 @@ def outline(doc: dict[str, Any]) -> list[dict[str, Any]]:
     return list(sequences.values())
 
 
+FRAMES = ("2.39:1", "2:1", "1.85:1", "16:9", "4:3", "1:1", "4:5", "9:16")  # the shapes the page offers for the export
+
+
+def frame_ratio(frame: str | None) -> float | None:
+    """The width / height of an export shape such as "2.39:1" or "4:5"; None for anything else."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*", str(frame or ""))
+    return float(match[1]) / float(match[2]) if match and float(match[1]) > 0 and float(match[2]) > 0 else None
+
+
 def edit_key(doc: dict[str, Any]) -> str:
     """What an export depends on (shots in the cut with their takes, trims and transitions, the sound, text and subtitles): a delivered
     version whose key differs from the document's is out of date."""
@@ -837,9 +868,17 @@ def edit_key(doc: dict[str, Any]) -> str:
     edit["overlays"] = [{key: item.get(key) for key in ("path", "start_s", "end_s", "fade_s")} for item in doc["edit"].get("overlays", [])]
     if doc["edit"].get("level_voices") and doc["brief"].get("voices_from_model"):  # listed only when set: older exports stay up to date
         edit["level_voices"] = True
+    if doc["edit"].get("frame"):
+        edit["frame"] = doc["edit"]["frame"]
     if doc["edit"].get("song_subtitles") and on_the_song(doc):
         edit["song_subtitles"] = True
     return hashlib.sha1(json.dumps([cut, edit, doc["brief"].get("song")], sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def conversation_log(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """The log since the user last started a new conversation with the showrunner: what the showrunner reads of it and what the page's conversation shows."""
+    start = doc["director"].get("conversation_start", 0)
+    return [entry for entry in doc["log"] if entry["time"] >= start]
 
 
 def summary(doc: dict[str, Any], sequence: str | None = None) -> dict[str, Any]:
@@ -858,10 +897,11 @@ def summary(doc: dict[str, Any], sequence: str | None = None) -> dict[str, Any]:
                    "included": shot["included"], "cast": shot["cast"], "prompt": shot_prompt(shot)[:prompt_chars], "takes": len(shot["takes"]), "chosen_take": shot["chosen_take"],
                    **({"dialogue": shot["dialogue"]} if shot.get("dialogue") else {}), **({"speed": shot["speed"]} if shot["speed"] != 1.0 else {}), **({"sound": False} if not shot["sound"] else {}), **({"cut_extra_words": False} if not shot.get("cut_extra_words", True) else {}),
                    "verdict": (chosen_take(shot) or {}).get("verdict"), "take_path": (chosen_take(shot) or {}).get("path"), "notes": shot["notes"],
+                   **({"motion": shot["motion"]} if shot.get("motion") else {}), **({"staged": True} if shot.get("staged") else {}),
                    **({"changed_by_user": True} if shot.get("updated_by") == "user" else {}), **({"prompt_stale": True} if shot.get("prompt_stale") else {})}
                   for shot in shots],
         # the user's requests and notes, with what became of the showrunner's runs (a request whose run failed reads as such)
-        "user_changes": [entry for entry in doc["log"][-20:] if entry.get("by") in ("user", "system")],
+        "user_changes": [entry for entry in conversation_log(doc)[-20:] if entry.get("by") in ("user", "system")],
         "deliverables": doc["deliverables"][-3:],
     }
     if doc.get("outline") or len(doc["shots"]) > 24:
@@ -872,7 +912,7 @@ def summary(doc: dict[str, Any], sequence: str | None = None) -> dict[str, Any]:
 # Operations ---------------------------------------------------------------------------------------------------------------------------
 
 BRIEF_FIELDS = {"kind", "title", "text", "song", "source", "script", "references", "duration_s", "aspect", "resolution", "draft_resolution", "style_tags", "style", "pacing", "language", "plan_first", "budget_minutes",
-                "templates", "read_other_productions", "review_before_edit", "shot_min_s", "shot_max_s", "voices_from_model", "group_renders", "render_min_s", "render_max_s", "song_voices"}
+                "templates", "read_other_productions", "review_before_edit", "user_checks_takes", "shot_min_s", "shot_max_s", "voices_from_model", "group_renders", "render_min_s", "render_max_s", "song_voices", "screenplay_3d"}
 DEFAULT_LENGTH_S = 30.0  # what the Brief shows and plans for until the user sets a length, longer when its script needs it
 SCRIPT_LINE_S = 0.8  # what a line of the script adds to the time its words take: the pause, a cut, a reaction
 RENDER_MIN_S = 8.0  # a remake's shorter renders lose the lips: Skate Queen s3 alone (5.8 s) did not follow the singing, with its neighbour (9.5 s) it did
@@ -906,10 +946,10 @@ def shot_range_words(doc: dict[str, Any]) -> str:
     return f"{low:g} to {high:g} s" if low and high else f"at least {low:g} s" if low else f"at most {high:g} s" if high else ""
 GENERATION_SHORTHAND = {"prompt", "negative_prompt", "audio_guide", "image_refs", "image_start", "video_length", "seed", "template", "settings"}
 SHOT_FIELDS = {"title", "section", "intent", "camera", "cast", "dialogue", "duration_s", "audio_slice", "generation", "status", "locked", "included", "chosen_take", "trim", "speed", "sound",
-               "transition", "notes", "cut_extra_words", "source_range", "source_poster", "painted_frames", "seen", "looked", "rendering_with", "continues", "start_from", "end_on", "audio_part"}
+               "transition", "notes", "cut_extra_words", "source_range", "source_poster", "painted_frames", "seen", "looked", "rendering_with", "continues", "start_from", "end_on", "audio_part", "motion", "staged"}
 SPEEDS = (0.25, 4.0)  # what a browser plays with its sound and the export's filters handle
 CAST_FIELDS = {"name", "role", "description", "images", "master", "voice", "voice_description", "voice_text", "lora", "locked", "looks"}
-MEDIA_SETTINGS = {"image_refs", "image_start", "image_end", "image_guide", "image_mask", "video_guide", "video_mask", "video_source", "audio_guide", "audio_guide2",
+MEDIA_SETTINGS = {"image_refs", "image_start", "image_end", "image_guide", "image_mask", "video_guide", "video_mask", "video_source", "audio_guide", "audio_guide2", "audio_guide3",
                   "audio_source", "custom_guide"}  # the generation settings that name media files
 
 
@@ -953,7 +993,18 @@ def _generation_fields(fields: dict[str, Any]) -> dict[str, Any]:
     return rest
 
 
-DESCRIBING_FIELDS = ("intent", "camera", "cast")  # what a shot's prompt is written from
+DESCRIBING_FIELDS = ("intent", "camera", "cast", "motion")  # what a shot's prompt is written from (motion: what its staging in 3D follows)
+STAGED_FIELDS = (*DESCRIBING_FIELDS, "dialogue", "duration_s")  # what a staged shot's mock-up clip and prompt are made from: its lines and its length are in them
+
+
+def _pictures(shot: dict[str, Any]) -> list[Any]:
+    """The pictures a shot's prompt may number: how it starts and ends (its own picture or a frame of another shot) and its reference pictures.
+    One removed renumbers the others: "Picture 2" then names a picture the shot no longer sends."""
+    settings = shot["generation"].get("settings", {})
+    return copy.deepcopy([shot.get("start_from"), shot.get("end_on"), *(settings.get(key) for key in ("image_start", "image_end", "image_refs"))])
+
+
+NUMBERED_PICTURE = re.compile(r"\b(picture|image)\s*\d", re.IGNORECASE)  # "Picture 2", "image 3": a prompt that names pictures by their order
 
 
 def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revision: int) -> list[str]:
@@ -961,7 +1012,8 @@ def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revi
     unknown = set(fields) - SHOT_FIELDS
     if unknown:
         raise OperationError(f"Unknown shot fields: {', '.join(sorted(unknown))}.")
-    changed, described = [], [copy.deepcopy(shot.get(key)) for key in DESCRIBING_FIELDS]
+    describing = STAGED_FIELDS if shot.get("staged") else DESCRIBING_FIELDS
+    changed, described, pictures = [], [copy.deepcopy(shot.get(key)) for key in describing], _pictures(shot)
     if "audio_part" not in fields and ((fields.get("generation") or {}).get("settings") or {}).get("audio_guide", shot["generation"].get("settings", {}).get("audio_guide")) \
             != shot["generation"].get("settings", {}).get("audio_guide"):  # other audio is played whole
         fields["audio_part"] = None
@@ -999,7 +1051,7 @@ def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revi
         follow_line_cut(shot)
     if "prompt" in ((fields.get("generation") or {}).get("settings") or {}):
         shot.pop("prompt_stale", None)
-    elif by == "user" and shot_prompt(shot).strip() and described != [shot.get(key) for key in DESCRIBING_FIELDS]:  # its prompt no longer says what the user wants: the showrunner writes it again before rendering
+    elif by == "user" and shot_prompt(shot).strip() and (described != [shot.get(key) for key in describing] or pictures != _pictures(shot) and NUMBERED_PICTURE.search(shot_prompt(shot))):  # its prompt no longer says what the user wants: the showrunner writes it again (or stages the shot again) before rendering
         shot["prompt_stale"] = True
     if by == "user" and set(fields) - {"status"}:  # the user's last change of the shot: it protects it from the director's stale writes and replans
         shot["updated_by"], shot["updated_rev"] = by, revision
@@ -1079,7 +1131,7 @@ def _add_take(shot: dict[str, Any], take: dict[str, Any], by: str, choose: bool 
               "gpu_s": take.get("gpu_s")}  # gpu_s: the measured generation time, for shoot estimates
     if take.get("base_loras"):  # its LoRAs before the cast's (activated, multipliers): a new take adds the cast's as they are then
         record["base_loras"] = copy.deepcopy(take["base_loras"])
-    record.update({key: take[key] for key in ("tier", "kept_source", "links") if take.get(key)})  # tier: "draft" until it is shot final; kept_source: the edit reads the shot from the source itself;
+    record.update({key: take[key] for key in ("tier", "kept_source", "links", "voice_references") if take.get(key)})  # tier: "draft" until it is shot final; kept_source: the edit reads the shot from the source itself;
     # links: the takes of other shots it was made from (frame_links), to tell when one of them changed
     shot["takes"].append(record)
     if choose or shot["chosen_take"] is None:  # not chosen: another shot's render gave it this take, beside the one it uses
@@ -1228,6 +1280,7 @@ def _op_remove_cast(doc, op, by, revision, base_revision):
     doc["cast"].remove(member)
     for shot in doc["shots"]:
         shot["cast"] = [item for item in shot["cast"] if item != member["id"]]
+    doc["ideas"] = [idea for idea in doc["ideas"] if idea.get("cast") != member["id"]]
     doc["brief"]["song_voices"] = [singer for singer in doc["brief"]["song_voices"] if singer != member["id"]]  # they sing no more
 
 
@@ -1294,6 +1347,8 @@ def _op_split_shot(doc, op, by, revision, base_revision):
     at, length = float(_seconds(op.get("at_s"), "at_s") or 0.0), float(shot["duration_s"])
     if issue := song_range_issue(shot):
         raise OperationError(issue)
+    if shot.get("staged"):
+        raise OperationError(f"{shot['id']} is staged in 3D, as one mock-up clip: it becomes two shots in the screenplay, staged again.")
     if not 0.5 <= at <= length - 0.5:
         raise OperationError(f"Split {shot['id']} between 0.5 and {length - 0.5:g} s of its {length:g} s.")
     settings = shot["generation"].get("settings") or {}
@@ -1318,6 +1373,7 @@ def _op_remove_shot(doc, op, by, revision, base_revision):
     shot = find(doc["shots"], op.get("shot"), "shot")
     _check_shot_write(shot, by, set(), op.get("revision", base_revision))
     doc["shots"].remove(shot)
+    doc["ideas"] = [idea for idea in doc["ideas"] if idea.get("shot") != shot["id"]]
     for other in doc["shots"]:  # a shot that started or ended on one of its frames is on its own again (its take keeps that frame)
         for key in ("start_from", "end_on"):
             if (other.get(key) or {}).get("shot") == shot["id"]:
@@ -1408,6 +1464,8 @@ def _op_edit(doc, op, by, revision, base_revision):
     fields = dict(op.get("fields") or {})
     if "audio_mode" in fields and fields["audio_mode"] not in AUDIO_MODES:
         raise OperationError(f"audio_mode must be one of {', '.join(AUDIO_MODES)}.")
+    if fields.get("frame") and frame_ratio(fields["frame"]) is None:
+        raise OperationError(f"frame must be a shape such as 2.39:1 or 4:5 ({', '.join(FRAMES)}), or empty for the shape the shots have.")
     doc["edit"].update(copy.deepcopy(fields))
     if "subtitles" in fields:  # a subtitle file is timed on the cut of this moment: assembling a later cut moves its lines with their shots
         places = cut_places(doc)
@@ -1712,6 +1770,21 @@ def _op_bin_add(doc, op, by, revision, base_revision):
     return {"bin": record["id"]}
 
 
+def _op_idea(doc, op, by, revision, base_revision):
+    """A suggestion for a shot or a cast member that changes nothing until the user takes it or drops it: the change in words, and a concept picture."""
+    target = {"shot": find(doc["shots"], op.get("shot"), "shot")["id"]} if op.get("shot") else {"cast": find(doc["cast"], op.get("cast"), "cast member")["id"]}
+    text = str(op.get("text") or "").strip()
+    if not text:
+        raise OperationError("An idea needs its text: the change it suggests.")
+    record = {"id": _next_id("i", doc["ideas"]), **target, "text": text, "picture": op.get("picture") or None, "by": by, "created": now()}
+    doc["ideas"].append(record)
+    return {"idea": record["id"]}
+
+
+def _op_drop_idea(doc, op, by, revision, base_revision):
+    doc["ideas"].remove(find(doc["ideas"], op.get("idea"), "idea"))
+
+
 def _op_bin_remove(doc, op, by, revision, base_revision):
     doc["bin"].remove(find(doc["bin"], op.get("item"), "bin item"))
 
@@ -1757,4 +1830,4 @@ _OPS = {"heard": _op_heard, "remake": _op_remake, "brief": _op_brief, "style": _
         "reorder": _op_reorder, "add_take": _op_add_take, "split_shot": _op_split_shot, "verdict": _op_verdict, "remove_take": _op_remove_take, "edit": _op_edit, "log": _op_log,
         "director": _op_director, "line_audio": _op_line_audio, "bring_back": _op_bring_back, "restore_version": _op_restore_version, "outline": _op_outline, "add_overlay": _op_add_overlay, "update_overlay": _op_update_overlay,
         "remove_overlay": _op_remove_overlay, "deliverable": _op_deliverable, "budget": _op_budget, "audio": _op_audio, "lyrics": _op_lyrics, "review": _op_review, "bin_add": _op_bin_add, "bin_remove": _op_bin_remove,
-        "bin_to_take": _op_bin_to_take, "bin_to_track": _op_bin_to_track, "bin_to_shot": _op_bin_to_shot}
+        "bin_to_take": _op_bin_to_take, "bin_to_track": _op_bin_to_track, "bin_to_shot": _op_bin_to_shot, "idea": _op_idea, "drop_idea": _op_drop_idea}
