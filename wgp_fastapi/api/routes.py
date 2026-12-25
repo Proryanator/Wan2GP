@@ -67,6 +67,9 @@ from wgp_fastapi.models import (
     KreaImageResponse,
     KreaImageModel,
     InpaintPreset,
+    QwenImageRequest,
+    QwenImageResponse,
+    QwenImageModel,
 )
 from wgp_fastapi.models.v2v import (
     V2VModel,
@@ -1230,6 +1233,150 @@ async def krea_image(
                 "width": width,
                 "height": height,
                 "batch_size": batch_size,
+            }
+        }
+        raise HTTPException(status_code=500, detail=error_detail)
+
+
+@app.post(
+    "/api/v1/qwen-image",
+    response_model=QwenImageResponse,
+    summary="Qwen Image 2.1 Generation",
+    description="Generate images using Qwen Image 2.1 models. Supports text-to-image and image editing. "
+    "Models: qwen_image_21_7B (base), qwen_image_21_turbo_7B, qwen_image_21_turbo_7B_dwd (DWD), "
+    "qwen_image_21_viggle_image_swap. "
+    "Returns task_id immediately — poll /api/v1/tasks/{task_id} for status.",
+)
+async def qwen_image(
+    prompt: str = Form(...),
+    seed: int = Form(...),
+    num_inference_steps: int = Form(...),
+    width: int = Form(...),
+    height: int = Form(...),
+    batch_size: int = Form(...),
+    model: QwenImageModel = Form(default=QwenImageModel.QWEN_IMAGE_21_TURBO_7B),
+    image_prompt_type: str = Form("KI"),
+    image: UploadFile = File(None),
+    activated_loras: Optional[str] = Form(default=None),
+    guidance_scale: Optional[float] = Form(default=None),
+    kv_cache: Optional[str] = Form(default=None),
+    rgba: bool = Form(False),
+    mask: UploadFile = File(None),
+    inpaint_reference: UploadFile = File(None),
+    inpaint_preset: int = Form(0),
+    denoising_strength: float = Form(1.0),
+    control_image: UploadFile = File(None),
+) -> QwenImageResponse:
+    """Queue a Qwen Image 2.1 generation task."""
+    image_path: str | None = None
+    mask_path: str | None = None
+    inpaint_ref_path: str | None = None
+    control_image_path: str | None = None
+
+    try:
+        try:
+            if image is not None:
+                image_path = _save_upload_file(image, suffix=".png")
+        except Exception as e:
+            print(f"Unable to process the image: {e}")
+
+        try:
+            if mask is not None:
+                mask_path = _save_upload_file(mask, suffix=".png")
+        except Exception as e:
+            print(f"Unable to process the mask: {e}")
+
+        try:
+            if inpaint_reference is not None:
+                inpaint_ref_path = _save_upload_file(inpaint_reference, suffix=".png")
+        except Exception as e:
+            print(f"Unable to process the inpaint-reference: {e}")
+
+        try:
+            if control_image is not None:
+                control_image_path = _save_upload_file(control_image, suffix=".png")
+        except Exception as e:
+            print(f"Unable to process the control-image: {e}")
+
+        # Build request object
+        qwen_request = QwenImageRequest(
+            prompt=prompt,
+            seed=seed,
+            num_inference_steps=num_inference_steps,
+            width=width,
+            height=height,
+            batch_size=1,
+            model=model,
+            image_prompt_type=image_prompt_type,
+            image_path=image_path,
+            activated_loras=activated_loras,
+            guidance_scale=guidance_scale,
+            kv_cache=kv_cache,
+            rgba=rgba,
+            mask_path=mask_path,
+            inpaint_reference_path=inpaint_ref_path,
+            inpaint_preset=inpaint_preset,
+            denoising_strength=denoising_strength,
+            control_image_path=control_image_path,
+        )
+
+        # Convert to WanGP settings
+        settings = qwen_request.to_wgp_settings()
+
+        # Enable OOM retry for this endpoint
+        settings["_allow_oom_retry"] = True
+
+        # Queue first task
+        task_id = _queue_task(settings, endpoint="qwen-image")
+
+        # Queue additional copies if batch_size > 1
+        for _ in range(1, batch_size - 1):
+            _queue_task(QwenImageRequest(
+                prompt=prompt,
+                seed=seed,
+                num_inference_steps=num_inference_steps,
+                width=width,
+                height=height,
+                batch_size=1,
+                model=model,
+                image_prompt_type=image_prompt_type,
+                image_path=image_path,
+                activated_loras=activated_loras,
+                guidance_scale=guidance_scale,
+                kv_cache=kv_cache,
+                rgba=rgba,
+                mask_path=mask_path,
+                inpaint_reference_path=inpaint_ref_path,
+                inpaint_preset=inpaint_preset,
+                denoising_strength=denoising_strength,
+                control_image_path=control_image_path,
+            ).to_wgp_settings(), endpoint="qwen-image")
+
+        # Return task_id immediately
+        return JSONResponse(content={"task_id": task_id})
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        print(f"[ERROR] qwen-image endpoint failed: {e}")
+        print(tb)
+        error_detail = {
+            "error": str(e),
+            "type": type(e).__name__,
+            "traceback": tb,
+            "context": {
+                "prompt": prompt,
+                "model": model,
+                "seed": seed,
+                "num_inference_steps": num_inference_steps,
+                "width": width,
+                "height": height,
+                "batch_size": batch_size,
+                "image_uploaded": image is not None,
+                "mask_uploaded": mask is not None,
+                "control_image_uploaded": control_image is not None,
             }
         }
         raise HTTPException(status_code=500, detail=error_detail)

@@ -39,6 +39,11 @@ from wgp_fastapi.models.krea_image import (
     KreaImageTaskResponse,
     InpaintPreset,
 )
+from wgp_fastapi.models.qwen_image import (
+    QwenImageRequest,
+    QwenImageResponse,
+    QwenImageModel,
+)
 from wgp_fastapi.models.audio2video import (
     Audio2VideoRequest,
     Audio2VideoResponse,
@@ -72,4 +77,7 @@ __all__ = [
     "Audio2VideoRequest",
     "Audio2VideoResponse",
     "Audio2VideoModel",
+    "QwenImageRequest",
+    "QwenImageResponse",
+    "QwenImageModel",
 ]
