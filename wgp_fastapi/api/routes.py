@@ -755,6 +755,7 @@ async def image_to_video(
     accelerator_profile: bool = Form(False),
     first_block_cache: bool = Form(False),
     prompt_enhancer: bool = Form(False),
+    h3_ref_compression: Optional[str] = Form(default=None),
 ):
     image_path = None
     image_end_path = None
@@ -796,6 +797,7 @@ async def image_to_video(
             accelerator_profile=accelerator_profile,
             first_block_cache=first_block_cache,
             prompt_enhancer=prompt_enhancer,
+            h3_ref_compression=h3_ref_compression,
         )
 
         # Convert request to WanGP settings
