@@ -97,7 +97,7 @@ def test_fl2va_accelerator_profile_is_unchanged():
         (PI_H3_MODEL_IDS[0], 1, {"accelerator_profile": "true"}, "accelerator_profile"),
         (PI_H3_MODEL_IDS[0], 1, {"first_block_cache": "true"}, "first_block_cache"),
         (PI_H3_MODEL_IDS[0], 2, {}, "batch_size"),
-        (PI_H3_MODELS[-1], 3, {"accelerator_profile": "true"}, "accelerator_profile, batch_size"),
+        (PI_H3_MODEL_IDS[-1], 3, {"accelerator_profile": "true"}, "accelerator_profile, batch_size"),
         (PI_H3_MODEL_IDS[0], 1, {"pi_h3_release": "2.0"}, "Unsupported pi_H3_release"),
         ("minimax_h3_fl2va_pruned", 2, {}, None),
     ],
