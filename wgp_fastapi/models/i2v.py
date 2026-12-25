@@ -9,6 +9,7 @@ I2V_MODEL_TYPE_MAP = {
     "wan2_2_i2v_14b_enhanced_lightning_v2": "i2v_2_2_Enhanced_Lightning_v2",
     "minimax_h3_fl2va": "minimax_h3_fl2va",
     "minimax_h3_fl2va_pruned": "minimax_h3_fl2va_pruned",
+    "minimax_h3_ref2va_pruned_ultraframe": "minimax_h3_ref2va_pruned_ultraframe",
 }
 
 
@@ -18,6 +19,7 @@ class I2VVideoModel(str, Enum):
     WAN2_2_I2V_14B_ENHANCED_LIGHTNING_V2 = "wan2_2_i2v_14b_enhanced_lightning_v2"
     MINIMAX_H3_FL2VA = "minimax_h3_fl2va"
     MINIMAX_H3_FL2VA_PRUNED = "minimax_h3_fl2va_pruned"
+    MINIMAX_H3_REF2VA_PRUNED_ULTRAFRAME = "minimax_h3_ref2va_pruned_ultraframe"
 
     @property
     def model_type(self) -> str:
@@ -57,7 +59,7 @@ class ImageToVideoRequest(BaseModel):
     prompt_enhancer: Optional[bool] = Field(
         default=False,
         description="Enable LLM-based H3 prompt enhancement (rewrites prompt into H3's structured format with soundscape tags). "
-                    "Only applies to minimax_h3_fl2va and minimax_h3_fl2va_pruned.",
+                    "Applies to every MiniMax H3 model.",
     )
     h3_ref_compression: Optional[str] = Field(
         default=None,
@@ -124,6 +126,21 @@ class ImageToVideoRequest(BaseModel):
                 if settings.get("custom_settings") is None:
                     settings["custom_settings"] = {}
                 settings["custom_settings"]["h3_reference_compression"] = compression
+        elif self.model == I2VVideoModel.MINIMAX_H3_REF2VA_PRUNED_ULTRAFRAME:
+            # DWD UltraFrame draws the frames itself: 2 (2+1 Fast) or 3 (3+1 Cinema) low-resolution
+            # steps, a latent upscale, then one high-resolution step. It forces its own schedule and
+            # LoRA, so no accelerator profile or step skipping is applied here.
+            settings["num_inference_steps"] = min(3, max(2, self.num_inference_steps))
+            settings.update({
+                "sample_solver": "euler",
+                "guidance_scale": 1,
+                "flow_shift": 12,
+                "guidance_phases": 2,
+                "num_inference_steps2": 1,
+            })
+
+            if self.prompt_enhancer:
+                settings["prompt_enhancer"] = "T"
         else:
             # apply some wan2.2 settings; defaults from the UI
             if self.model == I2VVideoModel.WAN2_2_I2V_14B_ENHANCED_LIGHTNING_V2:
