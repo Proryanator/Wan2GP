@@ -855,9 +855,9 @@ WAC.setBusyInputHelper = function (visible) {
   if (!helper) {
     helper = document.createElement('span');
     helper.className = 'chat__input-helper';
-    helper.textContent = 'Press Enter to Queue Requests / CTRL Enter to Steer Deepy';
     stats.prepend(helper);
   }
+  helper.textContent = 'Enter to Queue / Ctrl+Enter to Steer (Pauses Generation)';
   helper.classList.toggle('is-visible', !!visible);
   helper.setAttribute('aria-hidden', visible ? 'false' : 'true');
   stats.classList.toggle('has-input-helper', !!visible);
@@ -1191,12 +1191,14 @@ WAC.syncDockLayout = function () {
 };
 
 WAC.setDockOpen = function (open, focusInput = true) {
+  const opening = open && !WAC.dockOpen;
   const firstOpen = open && !WAC.hasOpenedDock;
   if (open) WAC.hasOpenedDock = true;
   WAC.dockOpen = !!open;
   WAC.syncDockState();
   WAC.syncDockLayout();
   if (WAC.dockOpen) {
+    if (opening) WAC.onChatOpen?.();
     WAC.syncComposerLayout();
     if (firstOpen && WAC.state.order.length > 0) WAC.scrollToBottomAfterLayout();
     window.setTimeout(() => {
@@ -1273,6 +1275,39 @@ WAC.ensureShell = function () {
   return true;
 };
 
+// What will wake Deepy: a badge, and its list when it is pointed at, focused or tapped.
+WAC.showPending = function (rows) {
+  if (rows) WAC.pendingEvents = rows;
+  const events = WAC.pendingEvents || [];
+  const label = document.querySelector('#assistant_chat_html .chat__plugin-session'), parent = label || WAC.shell();
+  let badge = document.querySelector('#assistant_chat_html .chat__pending');
+  if (!parent || !events.length && !badge) return;
+  const reading = WAC.captureAutoscrollState();
+  if (!events.length) {
+    badge.remove();
+    WAC.applyAutoscrollState(reading);
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.className = 'chat__pending';
+    badge.innerHTML = '<button type="button"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span></span></button><div class="chat__pending-list"><strong>Pending Events</strong><ol></ol></div>';
+    badge.querySelector('button').onclick = () => badge.classList.toggle('is-open');
+    badge.addEventListener('focusout', () => badge.classList.remove('is-open'));
+  }
+  if (badge.parentNode !== parent) label ? label.append(badge) : parent.prepend(badge);
+  badge.querySelector('span').textContent = `${events.length} Pending`;
+  badge.querySelector('ol').replaceChildren(...events.map(event => {
+    const line = document.createElement('li'), title = document.createElement('b'), detail = document.createElement('small');
+    title.textContent = event.title;
+    const due = event.due_at ? new Date(event.due_at * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+    detail.textContent = [due, event.waits].filter(Boolean).join(' - ');
+    line.append(title, detail);
+    return line;
+  }));
+  WAC.applyAutoscrollState(reading);
+};
+
 WAC.isNearBottom = function () {
   const scroll = WAC.scroll();
   if (!scroll) return true;
@@ -1339,6 +1374,21 @@ WAC.markSyncRequired = function (event) {
     WAC.syncRecoveryPending = true;
     if (!WAC.requestCanonicalSync()) WAC.syncRecoveryPending = false;
   }
+};
+
+WAC.recoverChat = function (request, apply, reportError) {
+  // A slow repair of the previous conversation must not undo a plugin takeover or return.
+  const session = WAC.chatSessionId;
+  request.then(state => {
+    if (session !== WAC.chatSessionId) return;
+    WAC.syncRecoveryPending = false;
+    apply(state.chat, state);
+  }).catch(error => {
+    if (session !== WAC.chatSessionId) return;
+    WAC.syncRecoveryPending = false;
+    reportError(error);
+  });
+  return true;
 };
 
 WAC.syncAcknowledgesFollowedSubmission = function (messages, acknowledgedSubmissionIds) {
@@ -2605,8 +2655,10 @@ WAC.syncScrollBridge = function () {
     WAC.syncJumpToBottom();
     return;
   }
+  const remounted = !!WAC.scrollNode;
   if (WAC.scrollNode) WAC.scrollNode.removeEventListener('scroll', WAC.handleScroll, { passive: true });
   WAC.scrollNode = scroll;
+  if (remounted && WAC.dockOpen) WAC.onChatOpen?.();
   WAC.lastScrollState = WAC.captureAutoscrollState();
   WAC.scrollNode.addEventListener('scroll', WAC.handleScroll, { passive: true });
   // Media/layout changes can reach the bottom without changing scrollTop or firing scroll.
@@ -2654,7 +2706,14 @@ WAC.installObserver = function () {
   WAC.observer.observe(target, { childList: true, subtree: true });
   // Geometry and theme have explicit, narrow sources instead of observing
   // every class/style mutation on the page (including our own layout writes).
-  WAC.dockResizeObserver = new ResizeObserver(() => WAC.syncDockLayout());
+  let dockHidden = false;
+  WAC.dockResizeObserver = new ResizeObserver(() => {
+    WAC.syncDockLayout();
+    // Returning from another Gradio tab can reveal an already-open panel.
+    const hidden = !WAC.dock()?.getClientRects().length;
+    if (dockHidden && !hidden && WAC.dockOpen) WAC.onChatOpen?.();
+    dockHidden = hidden;
+  });
   WAC.themeObserver = new MutationObserver(() => WAC.syncThemeState());
   WAC.observeDockEnvironment = function () {
     const dock = WAC.dock();

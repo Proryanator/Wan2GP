@@ -113,6 +113,7 @@ class WanAny2V:
         self.num_train_timesteps = config.num_train_timesteps
         self.param_dtype = config.param_dtype
         self.model_def = model_def
+        self.pool_graph_stages = base_model_type in ("ti2v_2_2", "t2v_2_2", "i2v_2_2")
         self.model2 = None
         self.transformer_switch = model_def.get("URLs2", None) is not None
         self.is_mocha = model_def.get("mocha_mode", False)
@@ -1500,7 +1501,7 @@ class WanAny2V:
         if self.model2 is not None: update_loras_slists(self.model2, loras_slists, len(original_timesteps), phase_switch_step= phase_switch_step, phase_switch_step2= phase_switch_step2)
         callback(-1, None, True, override_num_inference_steps = updated_num_steps, denoising_extra = denoising_extra)
 
-        def clear():
+        def clear(*, completed=False):
             if sub_parallel_windows is not None:
                 if sub_parallel_cache is not None:
                     sub_parallel_cache.previous_residual = None
@@ -1512,7 +1513,10 @@ class WanAny2V:
                         sub_parallel_cache2.previous_modulated_input = None
                     self.model2.cache = sub_parallel_cache2
             clear_caches()
-            gc.collect()
+            if completed:
+                runtime.collect_if_needed()
+            else:
+                gc.collect()
             torch.cuda.empty_cache()
             return None
 
@@ -1535,7 +1539,7 @@ class WanAny2V:
             text_momentumbuffer  = MomentumBuffer(apg_momentum) 
             audio_momentumbuffer = MomentumBuffer(apg_momentum) 
         input_frames = input_frames2 = input_masks =input_masks2 = input_video = input_ref_images = input_ref_masks = pre_video_frame = None
-        gc.collect()
+        runtime.collect_if_needed()
         torch.cuda.empty_cache()
         # denoising
         trans = self.model
@@ -1810,7 +1814,7 @@ class WanAny2V:
                 callback(i, latents_preview[0], False, denoising_extra =denoising_extra )
                 latents_preview = None
 
-        clear()
+        clear(completed=True)
         if timestep_injection:
             latents[:, :, :source_latents.shape[2]] = source_latents
         if extended_overlapped_latents != None:

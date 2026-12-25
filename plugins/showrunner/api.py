@@ -24,7 +24,7 @@ from . import production as model, titles
 WEB = Path(__file__).with_name("web")
 GUIDE = Path(__file__).resolve().parents[2] / "docs" / "SHOWRUNNER.md"
 GALLERY = Path(__file__).resolve().parents[2] / "shared" / "gradio"
-GALLERY_ZOOM = ("image_zoom.js", "image_zoom.css", "page_gpu.js")  # the zoom of WanGP's image gallery, for the page's own image previews; its mark of a page drawn with a GPU
+GALLERY_ZOOM = ("image_zoom.js", "image_zoom.css", "page_gpu.js", "media_viewer.js", "media_viewer.css")  # WanGP's shared media viewer and its gallery zoom; its mark of a page drawn with a GPU
 ASSET = re.compile(r"(?:js|css)/[\w.-]+\.(?:js|css)|icons/[\w.-]+\.svg|[\w.-]+\.(?:svg|png|webmanifest)")
 
 
@@ -50,6 +50,7 @@ class DirectorRequest(BaseModel):
     message: str = ""
     shots: list[str] = Field(default_factory=list)
     new_version: bool = True  # False: the task ends without assembling, the user makes the next version
+    label: str = ""  # what the panel shows of the request, when the message is the page's own long instruction
 
 
 class SongVoiceRequest(BaseModel):
@@ -93,6 +94,30 @@ class TextChange(BaseModel):
     fields: dict[str, Any]
 
 
+class FromWanGP(BaseModel):
+    media: str  # a gallery id of WanGP's latest generations
+
+
+class Snapshot(BaseModel):
+    shot: str
+    take: str
+    at_s: float = Field(default=0.0, ge=0)  # seconds into the take
+
+
+class Part(BaseModel):
+    start_s: float = Field(ge=0)  # the timeline's In and Out marks
+    end_s: float = Field(gt=0)
+
+
+class CastImport(BaseModel):
+    source: str  # the production the members come from (library: the cast library)
+    cast: list[str] = Field(min_length=1)  # their ids there
+
+
+class CastPick(BaseModel):
+    cast: list[str] = Field(min_length=1)  # members of the production
+
+
 class BringBack(BaseModel):
     kind: str
     item: str
@@ -121,6 +146,12 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
         except KeyError as error:
             raise HTTPException(404, str(error.args[0]))
 
+    def cast_owner(production_id: str):  # a production, or the cast library (library)
+        try:
+            return showrunner.cast_owner(production_id)
+        except KeyError as error:
+            raise HTTPException(404, str(error.args[0]))
+
     @app.exception_handler(model.OperationError)
     async def refused(request, error):
         return JSONResponse({"detail": str(error), "current": error.current}, status_code=409)
@@ -139,7 +170,8 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        page = (WEB / "index.html").read_text(encoding="utf-8")
+        from shared.deepy.chat import embed_plugin_chat
+        page = embed_plugin_chat((WEB / "index.html").read_text(encoding="utf-8"))
         # Stylesheets and icons get a version; ES modules must keep one URL each (an import of ./app.js would otherwise load a second app).
         page = re.sub(r'href="(assets/)([^"?]+)"', lambda match: f'href="{match[1]}{match[2]}?v={(WEB / match[2]).stat().st_mtime_ns}"' if (WEB / match[2]).is_file() else match[0], page)
         return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
@@ -267,9 +299,9 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.delete("/api/productions/{production_id}")
     def trash(production_id: str):
-        production(production_id)
-        showrunner.director.stop(production_id)
-        store.trash(production_id)
+        from shared.deepy.plugin_jobs import deleting_workspace
+        with deleting_workspace(production(production_id).folder / "media"):
+            showrunner.trash_workspace(production_id)
         return {"trashed": production_id}
 
     @app.post("/api/productions/{production_id}/upload")
@@ -287,7 +319,7 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
 
     @app.get("/api/productions/{production_id}/file")
     def media_file(production_id: str, path: str, download: bool = False):
-        target = production(production_id)
+        target = cast_owner(production_id)
         file = target.resolve(path)
         if file is None or not file.is_file():
             raise HTTPException(404, "File not found.")
@@ -360,7 +392,7 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     @app.post("/api/productions/{production_id}/director")
     def direct(production_id: str, request: DirectorRequest):
         production(production_id)
-        return showrunner.director.start(production_id, request.task, request.message, request.shots, request.new_version)
+        return showrunner.director.start(production_id, request.task, request.message, request.shots, request.new_version, label=request.label)
 
     @app.post("/api/productions/{production_id}/director/steer")
     def steer(production_id: str, request: Steer):
@@ -396,6 +428,11 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
         showrunner.director.stop(production_id)
         return showrunner.director.status(production_id)
 
+    @app.post("/api/productions/{production_id}/director/new-conversation")
+    def new_conversation(production_id: str):
+        production(production_id)
+        return showrunner.director.new_conversation(production_id)
+
     @app.get("/api/productions/{production_id}/templates")
     def template_roles(production_id: str):
         production(production_id)
@@ -415,6 +452,70 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     async def cast_loras(production_id: str):
         production(production_id)
         return await run_in_threadpool(showrunner.cast_lora_choices, production_id)
+
+    @app.get("/api/productions/{production_id}/cleanup")
+    def cleanup_preview(production_id: str):
+        production(production_id)
+        return showrunner.cleanup_preview(production_id)
+
+    @app.post("/api/productions/{production_id}/cleanup")
+    def cleanup(production_id: str):
+        production(production_id)
+        return showrunner.cleanup(production_id)
+
+    @app.get("/api/productions/{production_id}/cast-sources")
+    def cast_sources(production_id: str):
+        production(production_id)
+        return showrunner.cast_sources(production_id)
+
+    @app.post("/api/productions/{production_id}/import-cast")
+    def import_cast(production_id: str, request: CastImport):
+        cast_owner(production_id)
+        cast_owner(request.source)
+        return {"cast": showrunner.import_cast(production_id, request.source, request.cast)}
+
+    @app.post("/api/productions/{production_id}/ideas/{idea_id}/use")
+    def use_idea(production_id: str, idea_id: str):
+        production(production_id)
+        return showrunner.use_idea(production_id, idea_id)
+
+    @app.post("/api/productions/{production_id}/save-to-library")
+    def save_to_library(production_id: str, request: CastPick):
+        production(production_id)
+        return {"cast": showrunner.save_to_library(production_id, request.cast)}
+
+    @app.get("/api/library")
+    def library():
+        return {"names": showrunner.library_names()}
+
+    @app.delete("/api/library/cast/{cast_id}")
+    def remove_from_library(cast_id: str):
+        showrunner.remove_from_library(cast_id)
+        return {"removed": cast_id}
+
+    @app.get("/api/productions/{production_id}/export-cast")
+    async def export_cast(production_id: str):
+        title = cast_owner(production_id).snapshot()["title"]
+        folder = store.root / ".exports"
+        folder.mkdir(exist_ok=True)
+        path = await run_in_threadpool(showrunner.export_cast, production_id, folder / f"cast-{uuid.uuid4().hex[:8]}.zip")
+        name = re.sub(r'[\\/:*?"<>|]+', " ", title).strip() or production_id
+        return FileResponse(path, filename=f"{name} - cast.zip", background=BackgroundTask(path.unlink, missing_ok=True))
+
+    @app.post("/api/productions/{production_id}/import-cast-file")
+    async def import_cast_file(production_id: str, file: UploadFile = File(...)):
+        cast_owner(production_id)
+        folder = store.root / ".exports"
+        folder.mkdir(exist_ok=True)
+        temporary = folder / f"cast-import-{uuid.uuid4().hex[:8]}.zip"
+        with temporary.open("wb") as handle:
+            shutil.copyfileobj(file.file, handle, 1 << 20)
+        try:
+            return {"cast": await run_in_threadpool(showrunner.import_cast_file, production_id, temporary)}
+        except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, AttributeError) as error:  # a file from elsewhere
+            raise HTTPException(400, f"This file cannot be imported as a cast: {error}")
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @app.post("/api/productions/{production_id}/text")
     async def add_text(production_id: str, request: Text):
@@ -476,6 +577,34 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     async def assemble(production_id: str):
         production(production_id)
         return await run_in_threadpool(showrunner.assemble, production_id)
+
+    @app.get("/api/wangp-generations")
+    def wangp_generations():
+        return showrunner.wangp_generations()
+
+    @app.get("/api/wangp-generations/{media_id}")
+    def wangp_generation_file(media_id: str):
+        return FileResponse(showrunner.wangp_generation_path(media_id), headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/productions/{production_id}/shots/{shot_id}/take-from-wangp")
+    async def take_from_wangp(production_id: str, shot_id: str, request: FromWanGP):
+        production(production_id)
+        return await run_in_threadpool(showrunner.take_from_wangp, production_id, shot_id, request.media)
+
+    @app.post("/api/productions/{production_id}/snapshot")
+    async def snapshot(production_id: str, request: Snapshot):
+        production(production_id)
+        return await run_in_threadpool(showrunner.snapshot, production_id, request.shot, request.take, request.at_s)
+
+    @app.post("/api/productions/{production_id}/shots/{shot_id}/generator")
+    async def to_generator(production_id: str, shot_id: str):
+        production(production_id)
+        return await run_in_threadpool(showrunner.generator_settings, production_id, shot_id)
+
+    @app.post("/api/productions/{production_id}/assemble-part")
+    async def assemble_part(production_id: str, request: Part):
+        production(production_id)
+        return await run_in_threadpool(showrunner.assemble_part, production_id, request.start_s, request.end_s)
 
     def subscribe(production):
         """The events of one production (or of all), queued for this event loop, and the call that stops them."""

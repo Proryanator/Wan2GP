@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Prime filesystem access: free workspace, create-only outputs, configured folders."""
 
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -12,6 +13,10 @@ from shared.utils.virtual_media import VIEW_FOLDER
 class PrimeFileAccessPolicy(FileAccessPolicy):
     workspace: Path | None = None
     prompt_read_only: bool = True
+    session_memory: Path | None = None  # the session's notes, @session_memory (shared.deepy.memory)
+    shared_memory: Path | None = None  # the notes kept across sessions, @memory, when enabled for the session
+    memory_listed_at: float = 0.0  # when the session's system prompt listed the shared notes
+    job_documents: Path | None = None  # a scheduled job's files, @job_documents: read in every mode, never written
 
     @property
     def read_enabled(self):
@@ -22,8 +27,12 @@ class PrimeFileAccessPolicy(FileAccessPolicy):
         return True
 
     @property
+    def memory_roots(self):
+        return tuple(root for root in (self.session_memory, self.shared_memory) if root is not None)
+
+    @property
     def base_roots(self):
-        return _unique_paths([*self.output_roots, *([self.workspace] if self.workspace is not None else [])])
+        return _unique_paths([*self.output_roots, *([self.workspace] if self.workspace is not None else []), *self.memory_roots, *([self.job_documents] if self.job_documents is not None else [])])
 
     @property
     def read_roots(self):
@@ -31,7 +40,7 @@ class PrimeFileAccessPolicy(FileAccessPolicy):
 
     @property
     def write_roots(self):
-        return _unique_paths([*([self.workspace] if self.workspace is not None else []), *([*self.output_roots, *self.selected_roots] if self.mode == "read_write" else [])])
+        return _unique_paths([*([self.workspace] if self.workspace is not None else []), *self.memory_roots, *([*self.output_roots, *(root for root in self.selected_roots if root != self.job_documents)] if self.mode == "read_write" else [])])
 
     @property
     def mounts(self):
@@ -61,14 +70,21 @@ class PrimeFileAccessPolicy(FileAccessPolicy):
         target = self.resolve_path(path)
         return not (self.workspace is not None and _inside(target, self.workspace)) and any(_inside(target, root) for root in self.output_roots)
 
+    def _check_job_documents(self, target):  # also when a configured folder holds them
+        if self.job_documents is not None and _inside(target, self.job_documents):
+            raise PermissionError("@job_documents is read-only: write changed copies in @documents.")
+        return target
+
     def require_write(self, path):
-        target = super().require_write(path)
+        target = self._check_job_documents(super().require_write(path))
         if self.create_only(target) and target.exists() and not target.is_dir():
             raise PermissionError(f"Output files are create-only; existing files cannot be modified or overwritten: {self.virtualize_path(target)}")
         return target
 
     def require_mutation(self, path):
-        target = super().require_write(path)
+        target = self._check_job_documents(super().require_write(path))
+        if self.job_documents is not None and _inside(self.job_documents, target):
+            raise PermissionError("The folder of the job's documents cannot be moved or deleted.")
         if self.create_only(target) or any(_inside(root, target) for root in self.output_roots):
             raise PermissionError("Output folders and their contents cannot be deleted, renamed or moved.")
         if self.workspace is not None and _inside(target, self.workspace):
@@ -89,3 +105,25 @@ def build_prime_policy(base, workspace):
     while alias in base.aliases:
         alias, index = f"documents{index}", index + 1
     return policy.with_root(workspace, alias)
+
+
+def with_job_documents(policy, folder):
+    alias, index = "job_documents", 2
+    while alias in policy.root_aliases:
+        alias, index = f"job_documents{index}", index + 1
+    return replace(policy.with_root(folder, alias), job_documents=Path(folder).resolve())
+
+
+def with_memory(policy, session_memory, shared_memory=None):
+    """Deepy Prime's memory folders, writable whatever the filesystem access: @session_memory for the session's notes and, when given,
+    @memory for the notes kept across sessions (numbered like @documents when a configured folder took the name)."""
+    for field, base, root in (("session_memory", "session_memory", session_memory), ("shared_memory", "memory", shared_memory)):
+        if root is None:
+            continue
+        root = Path(root).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        alias, index = base, 2
+        while alias in policy.root_aliases:
+            alias, index = f"{base}{index}", index + 1
+        policy = replace(policy.with_root(root, alias), **{field: root})
+    return replace(policy, memory_listed_at=time.time())

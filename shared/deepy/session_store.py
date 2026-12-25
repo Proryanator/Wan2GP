@@ -12,6 +12,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 import zipfile
@@ -22,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from shared.utils.file_moves import write_synced
 from shared.utils.gallery_media import disambiguate_gallery_media_ids, gallery_media_ids
 from shared.utils.gallery_sources import MESH_EXTENSIONS, WORLD_EXTENSIONS
 from shared.utils.readable_paths import available_path, safe_name
@@ -31,6 +33,8 @@ SESSION_SCHEMA_VERSION = 1
 CONTEXT_SCHEMA_VERSION = 1
 UI_JOURNAL_SCHEMA_VERSION = 1
 DEFAULT_SESSIONS_FOLDER = "deepy_sessions"
+SHARED_MEMORY_FOLDER = "_memory"  # Deepy Prime's notes kept across sessions (shared.deepy.memory), never a session's folder name
+PUBLICATIONS_FOLDER = "_publications"  # what Deepy Prime published (shared.deepy.publications), never a session's folder name either
 MONO_SESSION_POINTER_FILENAME = ".mono-session"
 UI_JOURNAL_FILENAME = "cards.jsonl"
 GALLERY_MEDIA_LINK = "link"
@@ -187,7 +191,7 @@ def _new_session_directory(root: Path, title: str) -> Path:
     name = safe_name(title)
     if _MONO_SESSION_DIR_RE.fullmatch(name):
         name = '_' + name
-    reserved = ['_exports']
+    reserved = ['_exports', SHARED_MEMORY_FOLDER, PUBLICATIONS_FOLDER]
     for _directory, manifest in _session_manifests(root).values():
         reserved.extend(Path(path).name for path in manifest.get('previous_directories', []) if Path(path).parent == root)
     return available_path(root, name, reserved=reserved)
@@ -235,9 +239,17 @@ def close_external_session(storage_id: str) -> None:
         _EXTERNAL.pop(storage_id, None)
 
 
-def session_folder_in_use(directory: Path) -> bool:
+def session_lock_owner(directory: Path) -> int | None:
+    """Return the PID holding this folder, without opening the session or removing a stale lock."""
     lock_path = directory / ".session.lock"
-    return lock_path.is_file() and _lock_held(_read_json(lock_path))
+    if not lock_path.is_file():
+        return None
+    lock = _read_json(lock_path)
+    return int(lock["pid"]) if _lock_held(lock) else None
+
+
+def session_folder_in_use(directory: Path) -> bool:
+    return session_lock_owner(directory) is not None
 
 
 class SessionReferences:
@@ -385,9 +397,18 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(json.dumps(_json_safe(value), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        write_synced(temporary, json.dumps(_json_safe(value), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))  # on disk before it replaces the previous version
         with _ROOT_LOCK:
-            os.replace(temporary, path)
+            # On Windows another reader (including a file indexer) can briefly
+            # deny replacement. Keep the last complete save until the rename works.
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                        raise
+                    time.sleep(.01 * 2 ** attempt)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -716,7 +737,20 @@ def _lock_held(lock: dict) -> bool:
     if pid == os.getpid():
         with _ROOT_LOCK:
             return str(lock.get("token", "")) in _OWNED_LOCKS
-    return _process_alive(pid)
+    if not _process_alive(pid):
+        return False
+    # The OS may have reassigned a crashed server's PID. Only a process already
+    # running when the lock was written could own it. Keep ambiguous locks.
+    import psutil
+    try:
+        created = datetime.fromisoformat(lock["created_at"].replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            return True
+        return psutil.Process(pid).create_time() <= created.timestamp() + 0.001  # lock times truncate to milliseconds
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.AccessDenied, KeyError, AttributeError, ValueError, OverflowError, OSError):
+        return True
 
 
 def _acquire_session_lock(session, directory: Path) -> None:
@@ -846,6 +880,7 @@ def session_metadata(session) -> dict[str, Any]:
         "updated_at": str(session.storage_updated_at or ""),
         "gallery_media_mode": normalize_gallery_media_mode(session.gallery_media_mode),
         **({"gallery_workspace_id": session.gallery_workspace_id} if session.gallery_workspace_id else {}),
+        **({"assistant": {"name": session.assistant_name, "persona": session.assistant_persona}} if session.assistant_name or session.assistant_persona else {}),
     }
 
 
@@ -1045,6 +1080,7 @@ def _write_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         "updated_at": updated_at,
         "gallery_media_mode": mode,
         **({"gallery_workspace_id": metadata["gallery_workspace_id"]} if metadata.get("gallery_workspace_id") else {}),
+        **({"assistant": metadata["assistant"]} if metadata.get("assistant") else {}),
         "context_revision": int(snapshot["revision"]),
         "message_count": len(context["chat"]["messages"]),
         "card_count": card_count,
@@ -1201,10 +1237,10 @@ def validate_session(storage_id: str, deepy_type: str, active_session=None) -> d
                 _session_member_path(directory, relative_path)
     lock_path = directory / ".session.lock"
     active_lock = active_session is not None and active_session.storage_session_id == storage_id and Path(str(active_session.session_lock_path or "")) == lock_path
-    if lock_path.is_file() and not active_lock:
-        lock = _read_json(lock_path)
-        if _lock_held(lock):
-            raise SessionLockedError(f"Deepy session is already open by process {int(lock.get('pid', 0) or 0)}.")
+    if not active_lock:
+        owner = session_lock_owner(directory)
+        if owner is not None:
+            raise SessionLockedError(f"Deepy session is already open by process {owner}.")
     return manifest
 
 
@@ -1284,6 +1320,8 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.storage_updated_at = str(manifest.get("updated_at", "") or "")
     session.gallery_media_mode = normalize_gallery_media_mode(manifest.get("gallery_media_mode"))
     session.gallery_workspace_id = str(manifest.get("gallery_workspace_id", "") or "")
+    assistant = manifest.get("assistant") if isinstance(manifest.get("assistant"), dict) else {}  # a session's own name and personality
+    session.assistant_name, session.assistant_persona = str(assistant.get("name", "") or ""), str(assistant.get("persona", "") or "")
     session.session_environment = _json_safe(context.get("environment", {}))
     session.chat_session_id = storage_id
     session.messages = _tool_arguments_as_mappings(list(chat.get("messages", []) or []))
@@ -1302,6 +1340,7 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.interruption_notice = str(chat.get("interruption_notice", "") or "")
     session.interruption_history = list(chat.get("interruption_history", []) or [])
     session.media_registry = list(context.get("media", []) or [])
+    session.mask_selections = {}
     from shared.deepy.media_links import restore_media_links
 
     restore_media_links(session.chat_transcript, replay_commands, session.media_registry)
@@ -1319,6 +1358,7 @@ def load_session(session, storage_id: str, deepy_type: str) -> dict[str, Any]:
     session.rendered_token_ids = []
     session.rendered_messages_len = 0
     session.runtime_snapshot = None
+    session.clock_note_at = None
     session.paused_runtime_snapshot = None
     session.pending_action_replay = pending_action
     session.pending_action_replay_messages = copy.deepcopy(session.messages) if pending_action is not None else []
@@ -1517,6 +1557,7 @@ def start_new_session(session, *, save_current: bool = True) -> None:
     session.storage_created_at = ""
     session.storage_updated_at = ""
     session.gallery_workspace_id = ""  # a new conversation takes the workspace shown at its first request
+    session.assistant_name = session.assistant_persona = ""
     session.session_environment = {}
     session.model_selection_runtime_signature = ""
     session.safe_checkpoint_revision = 0
@@ -1542,12 +1583,12 @@ def reset_session_files(session) -> None:
     _UI_JOURNAL_STATES[str(directory.resolve())] = {"transcript": [], "sequence": 0}
     session.ui_replay_commands = []
     session.ui_replay_sequence = 0
-    for child_name in ("workspace", "media"):
+    for child_name in ("workspace", "memory", "media"):  # memory: the session's notes (shared.deepy.memory)
         child = (directory / child_name).resolve()
         child.relative_to(directory)
         if child.is_dir():
             shutil.rmtree(child)
-        if child_name == "workspace" or session.gallery_media_mode == GALLERY_MEDIA_COPY:
+        if child_name != "media" or session.gallery_media_mode == GALLERY_MEDIA_COPY:
             child.mkdir()
     session.safe_checkpoint_revision = int(session.safe_checkpoint_revision or 0) + 1
     flush_session(session)
@@ -1777,6 +1818,7 @@ __all__ = [
     "reset_session_files",
     "schedule_autosave",
     "session_folder_in_use",
+    "session_lock_owner",
     "session_metadata",
     "session_workspace",
     "sessions_root",
