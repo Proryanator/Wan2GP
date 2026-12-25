@@ -70,6 +70,12 @@ def test_release_without_a_pi_h3_model_is_ignored():
     assert "config" not in settings
 
 
+def test_reference_compression_still_applies_to_pi_h3():
+    settings = make_request(PI_H3_MODEL_IDS[0], h3_ref_compression="strong").to_wgp_settings()
+
+    assert settings["custom_settings"]["h3_reference_compression"] == "strong"
+
+
 def test_other_models_keep_their_existing_defaults():
     settings = make_request("wan2_2_i2v_14b_enhanced_lightning_v2").to_wgp_settings()
 
@@ -86,15 +92,17 @@ def test_fl2va_accelerator_profile_is_unchanged():
 
 
 @pytest.mark.parametrize(
-    "model_id, form_fields, expected_detail",
+    "model_id, batch_size, form_fields, expected_detail",
     [
-        (PI_H3_MODEL_IDS[0], {"accelerator_profile": "true"}, "loads its own accelerator"),
-        (PI_H3_MODEL_IDS[0], {"first_block_cache": "true"}, "loads its own accelerator"),
-        (PI_H3_MODEL_IDS[0], {"pi_h3_release": "2.0"}, "Unsupported pi_H3_release"),
-        ("minimax_h3_fl2va_pruned", {"pi_h3_release": "1.0"}, None),
+        (PI_H3_MODEL_IDS[0], 1, {"accelerator_profile": "true"}, "accelerator_profile"),
+        (PI_H3_MODEL_IDS[0], 1, {"first_block_cache": "true"}, "first_block_cache"),
+        (PI_H3_MODEL_IDS[0], 2, {}, "batch_size"),
+        (PI_H3_MODELS[-1], 3, {"accelerator_profile": "true"}, "accelerator_profile, batch_size"),
+        (PI_H3_MODEL_IDS[0], 1, {"pi_h3_release": "2.0"}, "Unsupported pi_H3_release"),
+        ("minimax_h3_fl2va_pruned", 2, {}, None),
     ],
 )
-def test_i2v_endpoint_validates_pi_h3_options(client, model_id, form_fields, expected_detail):
+def test_i2v_endpoint_validates_pi_h3_options(client, model_id, batch_size, form_fields, expected_detail):
     response = client.post(
         "/api/v1/i2v",
         params={
@@ -103,7 +111,7 @@ def test_i2v_endpoint_validates_pi_h3_options(client, model_id, form_fields, exp
             "num_inference_steps": 4,
             "width": 832,
             "height": 480,
-            "batch_size": 1,
+            "batch_size": batch_size,
             "video_length": 81,
             "guidance_scale": 1.0,
             "fps": 16,
@@ -117,7 +125,8 @@ def test_i2v_endpoint_validates_pi_h3_options(client, model_id, form_fields, exp
         assert response.json()["task_id"] == "task-i2v"
     else:
         assert response.status_code == 422, response.text
-        assert expected_detail in response.text
+        for offending_option in expected_detail.split(", "):
+            assert offending_option in response.text
 
 
 def test_pi_h3_release_is_documented():

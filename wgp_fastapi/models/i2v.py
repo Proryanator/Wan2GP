@@ -94,6 +94,10 @@ class ImageToVideoRequest(BaseModel):
                     "prompt in the H3 format; 1.0 tolerates short or loosely written prompts. "
                     "Only applies to the minimax_h3_fl2va_pi_dwd_* and minimax_h3_fl2va_pruned_pi_dwd_* models.",
     )
+    h3_ref_compression: Optional[str] = Field(
+        default=None,
+        description="H3 Reference Compression: 'on' skips static/flat areas of reference frames (up to 2× faster), 'strong' keeps only 10% of tokens (can lose detail in busy scenes). Requires step skipping enabled. Only applies to minimax_h3_fl2va and minimax_h3_fl2va_pruned.",
+    )
 
     def to_wgp_settings(
         self,
@@ -155,6 +159,13 @@ class ImageToVideoRequest(BaseModel):
             # Pass low_quality flag through for GGUF model override (minimax_h3_fl2va_pruned)
             if self.low_quality:
                 settings["low_quality"] = True
+
+            # H3 Reference Compression: skip static/repeated content in reference frames/videos
+            if self.h3_ref_compression:
+                compression = (self.h3_ref_compression if self.h3_ref_compression in ("on", "strong") else "off")
+                if settings.get("custom_settings") is None:
+                    settings["custom_settings"] = {}
+                settings["custom_settings"]["h3_reference_compression"] = compression
         else:
             # apply some wan2.2 settings; defaults from the UI
             if self.model == I2VVideoModel.WAN2_2_I2V_14B_ENHANCED_LIGHTNING_V2:

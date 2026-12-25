@@ -756,6 +756,7 @@ async def image_to_video(
     first_block_cache: bool = Form(False),
     prompt_enhancer: bool = Form(False),
     pi_h3_release: str = Form("1.5"),
+    h3_ref_compression: Optional[str] = Form(default=None),
 ):
     image_path = None
     image_end_path = None
@@ -780,13 +781,17 @@ async def image_to_video(
                 detail=f"Unsupported pi_H3_release '{pi_h3_release}'. Choose '1.5' or '1.0'.",
             )
 
-        if model_enum in PI_H3_MODELS and (accelerator_profile or first_block_cache):
-            # pi-H3 ships its own DWD modules and LoRA; these only conflict with that fixed schedule
-            raise HTTPException(
-                status_code=422,
-                detail=(f"pi-H3 DWD ({model_enum.value}) loads its own accelerator and draws the frames directly. "
-                        "Leave accelerator_profile and first_block_cache off."),
-            )
+        if model_enum in PI_H3_MODELS:
+            # pi-H3 ships its own DWD modules and LoRA and draws one video per generation; these only conflict with that
+            unsupported = [name for name, on in (("accelerator_profile", accelerator_profile), ("first_block_cache", first_block_cache)) if on]
+            if batch_size != 1:
+                unsupported.append("batch_size")
+            if unsupported:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(f"pi-H3 DWD ({model_enum.value}) generates a single video with its own accelerator and no step "
+                            f"skipping. Turn off or set to 1: {', '.join(unsupported)}."),
+                )
 
         # ponytail: low_quality override forces GGUF models for all i2v calls
         if W2GP_LOW_QUALITY:
@@ -814,6 +819,7 @@ async def image_to_video(
             first_block_cache=first_block_cache,
             prompt_enhancer=prompt_enhancer,
             pi_h3_release=pi_h3_release_enum,
+            h3_ref_compression=h3_ref_compression,
         )
 
         # Convert request to WanGP settings
@@ -1043,6 +1049,7 @@ async def flux_image(
     mask: UploadFile = File(None),
     inpaint_reference: UploadFile = File(None),
     low_quality: bool = Form(False),
+    qwen21_kv_cache: str = Form("Disabled"),
 ) -> FluxImageResponse:
     # ponytail: low_quality override forces GGUF models for all flux_image calls
     if W2GP_LOW_QUALITY:
@@ -1062,6 +1069,7 @@ async def flux_image(
         image_prompt_type=image_prompt_type,
         activated_loras=activated_loras,
         low_quality=low_quality,
+        qwen21_kv_cache=qwen21_kv_cache,
     )
 
     image_path: str | None = None
