@@ -9,6 +9,10 @@ I2V_MODEL_TYPE_MAP = {
     "wan2_2_i2v_14b_enhanced_lightning_v2": "i2v_2_2_Enhanced_Lightning_v2",
     "minimax_h3_fl2va": "minimax_h3_fl2va",
     "minimax_h3_fl2va_pruned": "minimax_h3_fl2va_pruned",
+    "minimax_h3_fl2va_pi_dwd_2step": "minimax_h3_fl2va_pi_dwd_2step",
+    "minimax_h3_fl2va_pi_dwd_4step": "minimax_h3_fl2va_pi_dwd_4step",
+    "minimax_h3_fl2va_pruned_pi_dwd_2step": "minimax_h3_fl2va_pruned_pi_dwd_2step",
+    "minimax_h3_fl2va_pruned_pi_dwd_4step": "minimax_h3_fl2va_pruned_pi_dwd_4step",
 }
 
 
@@ -18,11 +22,36 @@ class I2VVideoModel(str, Enum):
     WAN2_2_I2V_14B_ENHANCED_LIGHTNING_V2 = "wan2_2_i2v_14b_enhanced_lightning_v2"
     MINIMAX_H3_FL2VA = "minimax_h3_fl2va"
     MINIMAX_H3_FL2VA_PRUNED = "minimax_h3_fl2va_pruned"
+    MINIMAX_H3_FL2VA_PI_DWD_2STEP = "minimax_h3_fl2va_pi_dwd_2step"
+    MINIMAX_H3_FL2VA_PI_DWD_4STEP = "minimax_h3_fl2va_pi_dwd_4step"
+    MINIMAX_H3_FL2VA_PRUNED_PI_DWD_2STEP = "minimax_h3_fl2va_pruned_pi_dwd_2step"
+    MINIMAX_H3_FL2VA_PRUNED_PI_DWD_4STEP = "minimax_h3_fl2va_pruned_pi_dwd_4step"
 
     @property
     def model_type(self) -> str:
         """Get the WanGP model_type string for this model."""
         return I2V_MODEL_TYPE_MAP.get(self.value, self.value)
+
+
+PI_H3_MODELS = (
+    I2VVideoModel.MINIMAX_H3_FL2VA_PI_DWD_2STEP,
+    I2VVideoModel.MINIMAX_H3_FL2VA_PI_DWD_4STEP,
+    I2VVideoModel.MINIMAX_H3_FL2VA_PRUNED_PI_DWD_2STEP,
+    I2VVideoModel.MINIMAX_H3_FL2VA_PRUNED_PI_DWD_4STEP,
+)
+
+MINIMAX_H3_MODELS = (I2VVideoModel.MINIMAX_H3_FL2VA, I2VVideoModel.MINIMAX_H3_FL2VA_PRUNED, *PI_H3_MODELS)
+
+
+class PiH3Release(str, Enum):
+    """The pi-H3 release a pi-H3 DWD generation is made with."""
+    V1_5 = "1.5"
+    V1_0 = "1.0"
+
+    @property
+    def config_selection(self) -> str:
+        """The WanGP config selection that loads this release's modules in place of the model's own."""
+        return "pi_release=1_0" if self is PiH3Release.V1_0 else ""
 
 
 class ImageToVideoRequest(BaseModel):
@@ -57,7 +86,13 @@ class ImageToVideoRequest(BaseModel):
     prompt_enhancer: Optional[bool] = Field(
         default=False,
         description="Enable LLM-based H3 prompt enhancement (rewrites prompt into H3's structured format with soundscape tags). "
-                    "Only applies to minimax_h3_fl2va and minimax_h3_fl2va_pruned.",
+                    "Only applies to the MiniMax H3 models.",
+    )
+    pi_h3_release: Optional[PiH3Release] = Field(
+        default=PiH3Release.V1_5,
+        description="Which pi-H3 release generates the video. 1.5 (default) stays closer to the start image and wants a detailed "
+                    "prompt in the H3 format; 1.0 tolerates short or loosely written prompts. "
+                    "Only applies to the minimax_h3_fl2va_pi_dwd_* and minimax_h3_fl2va_pruned_pi_dwd_* models.",
     )
 
     def to_wgp_settings(
@@ -81,15 +116,22 @@ class ImageToVideoRequest(BaseModel):
         }
 
         # Model-specific settings: MiniMax H3 FL2VA is applied differently from existing models
-        if self.model in (I2VVideoModel.MINIMAX_H3_FL2VA, I2VVideoModel.MINIMAX_H3_FL2VA_PRUNED):
+        if self.model in MINIMAX_H3_MODELS:
             # MiniMax H3 sampling defaults; euler is the only solver the H3 pipeline accepts
             settings["flow_shift"] = 12
             settings["sample_solver"] = "euler"
             settings["guidance_scale"] = 1
             settings["guidance_phases"] = 0
 
+            if self.model in PI_H3_MODELS:
+                # pi-H3 draws the frames directly on its last step and was trained for a fixed step count, so the model
+                # definition already fixes the steps, phases and sigmas; only its release is a choice here.
+                # It also ships its own accelerator LoRA and has no steps to skip, so the two below do not apply
+                config_selection = self.pi_h3_release.config_selection
+                if config_selection:
+                    settings["config"] = config_selection
             # LightX2V FL2V accelerator profile (mirrors profiles/minimax_h3/Lightx2v FL2V 4 Steps.json)
-            if self.accelerator_profile:
+            elif self.accelerator_profile:
                 settings.update({
                     "activated_loras": [
                         "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/loras/minimax_h3_lightx2v_ref2v_turbo_4step_alpha8_v0.1_bf16.safetensors"
@@ -101,8 +143,8 @@ class ImageToVideoRequest(BaseModel):
                 if settings["num_inference_steps"] > 4:
                     settings["num_inference_steps"] = 4
 
-            # First Block Cache step skipping at the upstream default 0.08 threshold
-            if self.first_block_cache:
+            # First Block Cache step skipping at the upstream default 0.08 threshold (pi-H3 has no cache to skip)
+            if self.first_block_cache and self.model not in PI_H3_MODELS:
                 settings["skip_steps_cache_type"] = "first_block"
                 settings["skip_steps_multiplier"] = 0.08
 

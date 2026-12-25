@@ -755,6 +755,7 @@ async def image_to_video(
     accelerator_profile: bool = Form(False),
     first_block_cache: bool = Form(False),
     prompt_enhancer: bool = Form(False),
+    pi_h3_release: str = Form("1.5"),
 ):
     image_path = None
     image_end_path = None
@@ -767,9 +768,25 @@ async def image_to_video(
             image_end_path = _save_upload_file(image_end, suffix=".png")
 
         # Create request object
-        from wgp_fastapi.models.i2v import I2VVideoModel
+        from wgp_fastapi.models.i2v import PI_H3_MODELS, I2VVideoModel, PiH3Release
 
         model_enum = I2VVideoModel(model)
+
+        try:
+            pi_h3_release_enum = PiH3Release(pi_h3_release)
+        except ValueError:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported pi_H3_release '{pi_h3_release}'. Choose '1.5' or '1.0'.",
+            )
+
+        if model_enum in PI_H3_MODELS and (accelerator_profile or first_block_cache):
+            # pi-H3 ships its own DWD modules and LoRA; these only conflict with that fixed schedule
+            raise HTTPException(
+                status_code=422,
+                detail=(f"pi-H3 DWD ({model_enum.value}) loads its own accelerator and draws the frames directly. "
+                        "Leave accelerator_profile and first_block_cache off."),
+            )
 
         # ponytail: low_quality override forces GGUF models for all i2v calls
         if W2GP_LOW_QUALITY:
@@ -796,6 +813,7 @@ async def image_to_video(
             accelerator_profile=accelerator_profile,
             first_block_cache=first_block_cache,
             prompt_enhancer=prompt_enhancer,
+            pi_h3_release=pi_h3_release_enum,
         )
 
         # Convert request to WanGP settings
