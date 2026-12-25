@@ -1025,6 +1025,7 @@ async def flux_image(
     mask: UploadFile = File(None),
     inpaint_reference: UploadFile = File(None),
     low_quality: bool = Form(False),
+    qwen21_kv_cache: str = Form("Disabled"),
 ) -> FluxImageResponse:
     # ponytail: low_quality override forces GGUF models for all flux_image calls
     if W2GP_LOW_QUALITY:
@@ -1044,6 +1045,7 @@ async def flux_image(
         image_prompt_type=image_prompt_type,
         activated_loras=activated_loras,
         low_quality=low_quality,
+        qwen21_kv_cache=qwen21_kv_cache,
     )
 
     image_path: str | None = None

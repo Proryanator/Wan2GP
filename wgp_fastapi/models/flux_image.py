@@ -18,9 +18,12 @@ FLUX_IMAGE_MODEL_TYPE_MAP = {
     "pi_flux2": "pi_flux2",
     "image_edit_plus_2509_nunchaku_fp4": "qwen_image_edit_plus_20B_nunchaku_r128_fp4",
     "image_edit_plus_2511": "qwen_image_edit_plus2_20B",
+    "qwen_image_21_turbo_7b": "qwen_image_21_turbo_7B",
+    "qwen_image_21_turbo_dwd_7b": "qwen_image_21_turbo_dwd_7B",
 }
 
 IMAGE_EDIT_MODELS = {"image_edit_plus_2509_nunchaku_fp4", "image_edit_plus_2511"}
+QWEN21_TURBO_MODELS = {"qwen_image_21_turbo_7b", "qwen_image_21_turbo_dwd_7b"}
 
 class FluxImageModel(str, Enum):
     """Supported models for flux-image generation."""
@@ -31,6 +34,8 @@ class FluxImageModel(str, Enum):
     PI_FLUX2 = "pi_flux2"
     IMAGE_EDIT_PLUS_2509_NUNCHAKU_FP4 = "image_edit_plus_2509_nunchaku_fp4"
     IMAGE_EDIT_PLUS_2511 = "image_edit_plus_2511"
+    QWEN_IMAGE_21_TURBO_7B = "qwen_image_21_turbo_7b"
+    QWEN_IMAGE_21_TURBO_DWD_7B = "qwen_image_21_turbo_dwd_7b"
 
     @property
     def model_type(self) -> str:
@@ -41,6 +46,11 @@ class FluxImageModel(str, Enum):
     def is_image_edit(self) -> bool:
         """Whether this model is an image edit model (vs flux generation)."""
         return self.value in IMAGE_EDIT_MODELS
+
+    @property
+    def is_qwen21_turbo(self) -> bool:
+        """Whether this model is a Qwen Image 2.1 Turbo variant."""
+        return self.value in QWEN21_TURBO_MODELS
 
 
 class FluxImageTaskResponse(BaseModel):
@@ -76,7 +86,7 @@ class FluxImageRequest(BaseModel):
     )
     model: FluxImageModel = Field(
         default=FluxImageModel.FLUX_2_KLEIN,
-        description="Model to use: flux_2_klein (distilled, default), flux_2_klein_base_9b (non-distilled), flux_2_klein_4b, pi_flux2",
+        description="Model to use: flux_2_klein (distilled, default), flux_2_klein_base_9b (non-distilled), flux_2_klein_4b, pi_flux2, qwen_image_21_turbo_7b (Qwen Image 2.1 Turbo), qwen_image_21_turbo_dwd_7b (Qwen Image 2.1 Turbo with DWD)",
     )
 
     # Image prompt type
@@ -105,6 +115,12 @@ class FluxImageRequest(BaseModel):
         description="Use GGUF Q3 quantized model for lower VRAM usage. Only applies to qwen_image_edit models.",
     )
 
+    # Turbo settings that override defaults
+    qwen21_kv_cache: Optional[str] = Field(
+        default="Disabled",
+        description="KV Cache for Qwen 2.1 Turbo: Disabled (default), INT8 (fastest), or INT8_RAM (lowest VRAM).",
+    )
+
     def to_wgp_settings(self, image_start_path: str | None = None) -> dict:
         """Convert to WanGP task settings dict."""
 
@@ -124,6 +140,33 @@ class FluxImageRequest(BaseModel):
         # qwen needs "KI" to keep background
         if self.model.is_image_edit:
             image_prompt_type = "KI"
+
+        # Qwen 2.1 Turbo overrides
+        is_qwen21_turbo = self.model.is_qwen21_turbo
+        if is_qwen21_turbo:
+            settings = {
+                "prompt": self.prompt,
+                "seed": self.seed,
+                "num_inference_steps": self.num_inference_steps,
+                "resolution": f"{self.width}x{self.height}",
+                "batch_size": self.batch_size,
+                "model_type": self.model.model_type,
+                "image_mode": 1,
+                "image_prompt_type": "KI",
+                "output_filename": f"{uuid.uuid4()}.png",
+                "guidance_scale": 1.0,
+                "sample_solver": "qwen21_turbo",
+                "activated_loras": loras_list,
+            }
+            # KV cache setting
+            settings["custom_settings"] = {"qwen21_kv_cache": self.qwen21_kv_cache}
+
+            # Handle image input
+            if image_start_path:
+                settings["video_prompt_type"] = "KI"
+                settings["image_refs"] = [image_start_path]
+
+            return settings
 
         settings = {
             # Core parameters
