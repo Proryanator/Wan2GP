@@ -22,6 +22,7 @@
 .topbar-tools .icon-button{flex:none;color:var(--secondary)}
 .topbar-tools .icon-button:hover{color:var(--accent)}
 dialog{background:var(--panel)}
+dialog .repair-files{max-height:32vh;overflow:auto;margin:12px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--inset);color:var(--ink);font-size:12px}
 *{box-sizing:border-box}html{overflow-anchor:none}body{margin:0}button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.43}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #a2aaff;outline-offset:3px}
 button{border:1px solid var(--line);border-radius:9px;background:var(--panel);padding:10px 16px;color:var(--ink);font-weight:600;transition:background .12s,border-color .12s}
 button:hover:not(:disabled){background:var(--hover);border-color:var(--border)}.primary{background:var(--primary);color:white;border-color:var(--primary)}button.primary:hover:not(:disabled){background:var(--primary-hover);border-color:var(--primary-hover)}.danger{color:var(--red)}.quiet{border-color:transparent;background:transparent}.small{padding:7px 11px;font-size:12px}
@@ -132,3 +133,9 @@ dialog{border:1px solid var(--line);border-radius:17px;padding:29px;width:460px;
 .version-options[open] > summary { margin-bottom:20px; }
 .detected-environment { margin-top:18px; }
 .manager-new{display:block;margin-top:6px;font-size:11px}
+.storage-item{border-top:1px solid var(--line);padding:14px 0}
+.storage-line{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px}
+.storage-line>div{flex:1 1 270px;min-width:0;overflow-wrap:anywhere}
+.storage-line .path{margin-top:5px;overflow-wrap:anywhere;white-space:normal}
+.storage-size{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
+.storage-item .notice{margin:12px 0 0}.storage-item .actions{margin-top:12px}
