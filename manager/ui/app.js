@@ -16,7 +16,8 @@ const state = {
   registration:{root:"",python:""}, detected:{environments:[],loading:false,error:null}, managerUpdate:undefined, latest:undefined, selectedLog:null, consoleExpanded:false, progressExpanded:false, launchDraft:null, preferencesDraft:null, authenticationDraft:{password:""}, savingPreferences:false,
   conda:{environments:[],warnings:[],loading:false,loaded:false,error:null},
   renderedView:null, scrollPositions:new Map(), flowKey:"install", flows:new Map(), panels:new Map(),
-  preparing:false, retention:null, latestChecking:false, managerChecking:false
+  preparing:false, retention:null, latestChecking:false, managerChecking:false,
+  disk:null, diskReview:null, forgetRoot:null, forgetting:false
 };
 state.remote={manual:false,kind:"github",repository:OFFICIAL_REPOSITORY,commit:"",choices:[],page:1,has_more:false,catalog_id:null,loaded_repository:null};
 const initialForm={...state.form},initialRemote={...state.remote};
@@ -33,7 +34,7 @@ function selectFlow(page){
 }
 const currentFlow=()=>state.flows.get(state.flowKey);
 const viewKey=()=>state.page+(state.page==="install"&&state.registerView?":registration":"");
-const applyLabel=plan=>plan.operation==="install"?(state.catalog?.profiles.Demo?"Install test installation":"Install WanGP"):plan.operation==="rollback"?"Restore this version":plan.operation==="update"?(state.preview?.startAfter?"Update &amp; Start":"Update WanGP"):"Apply changes";
+const applyLabel=plan=>plan.operation==="repair"?"Repair":plan.operation==="install"?(state.catalog?.profiles.Demo?"Install test installation":"Install WanGP"):plan.operation==="rollback"?"Restore this version":plan.operation==="update"?(state.preview?.startAfter?"Update &amp; Start":"Update WanGP"):"Apply changes";
 const icons = {
   sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/>',
   moon:'<path d="M20.7 14.2A9 9 0 0 1 9.8 3.3a9 9 0 1 0 10.9 10.9Z"/>',
@@ -46,6 +47,7 @@ const icons = {
   box:'<path d="m3 7 9-4 9 4-9 5zM3 7v10l9 4 9-4V7M12 12v9M7 5l10 5"/>',
   play:'<path d="m8 4 13 8-13 8z"/>',
   copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V3H3v13h5"/>',
+  storage:'<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>',
   save:'<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12l4 4v12a2 2 0 0 1-2 2Z"/><path d="M7 3v6h10V3M7 21v-8h10v8"/>',
   minimize:'<path d="M5 12h14"/>',
   expand:'<path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/>',
@@ -158,7 +160,7 @@ function managerStatus(){
   return '<section class="card manager-row"><h2>WanGP Manager <span>'+esc(state.version)+'</span></h2><span class="pill '+(!checking&&version?(available?"amber":"green"):"")+'">'+label+'</span>'+
     (available?button("view-manager-update","View update","small"):button("manager-update",unchecked?"Check Manager":version?"Check again":"Retry","small",checking||state.runtime_error))+'</section>';
 }
-const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","environment_usage","remove_version","set_retention","demo","register","sources","catalog"].includes(x.action));
+const busyJob = () => [...state.jobs.values()].find(x=>!x.done&&["preview","apply","recover","environment_usage","manager_storage","remove_version","set_retention","demo","register","sources","catalog"].includes(x.action));
 const launchLog = () => [...state.jobs.values()].reverse().find(x=>x.action==="launch"&&x.args?.root===selected()?.root);
 const usingRemote = () => !state.remote.manual||state.remote.kind==="github";
 const sourceArgs = () => usingRemote()?{repository:state.remote.repository,commit:state.remote.commit}:{source:state.form.source,release_id:state.form.release_id};
@@ -178,7 +180,7 @@ function progressMarkup(){
   const job=busyJob();
   if(!job){
     const plan=state.preview?.plan;
-    return plan&&["install","maintenance"].includes(state.page)&&!state.registerView?'<section id="progress-area" class="operation-dock ready" aria-label="Installation ready"><div class="row"><div><strong>Ready · '+esc(plan.target_release_id)+'</strong><p class="path">'+esc(plan.installation_root)+'</p><p>'+(plan.kernel_changes?kernelAction(plan)+'.':plan.reuse_environment?'Reuse the compatible environment.':'Create a new environment.')+' '+plan.changes.length+' source file change'+(plan.changes.length===1?'':'s')+'.</p></div>'+button('apply',applyLabel(plan),'primary',server()||state.runtime_error)+'</div></section>':'<div id="progress-area"></div>';
+    return plan&&["install","maintenance"].includes(state.page)&&!state.registerView?'<section id="progress-area" class="operation-dock ready" aria-label="Installation ready"><div class="row"><div><strong>Ready · '+esc(plan.target_release_id)+'</strong><p class="path">'+esc(plan.installation_root)+'</p><p>'+(plan.source_only?'Restore files from the local cache.':plan.kernel_changes?kernelAction(plan)+'.':plan.reuse_environment?'Reuse the compatible environment.':'Create a new environment.')+' '+plan.changes.length+' source file change'+(plan.changes.length===1?'':'s')+'.</p></div>'+button('apply',applyLabel(plan),'primary',server()||state.runtime_error)+'</div></section>':'<div id="progress-area"></div>';
   }
   const progress=operationProgress(job);
   return '<section id="progress-area" class="operation-dock" aria-label="Installation progress"><div class="row"><div class="operation-heading" role="status"><span class="spinner"></span><strong id="progress-title">'+esc(progress.title)+'</strong></div><div class="operation-actions">'+button('toggle-progress',state.progressExpanded?'Hide output':'Show output','small')+(job.action==="remove_version"?"":button('cancel','Cancel','quiet small',false,'data-id="'+job.id+'"'))+'</div></div><p id="progress-message">'+esc(progress.message)+'</p><div id="operation-meter" class="operation-meter '+(progress.total?'determinate':'')+'"><progress id="operation-progress" aria-label="Current step progress" '+(progress.total?'max="'+progress.total+'" value="'+progress.completed+'"':'')+'></progress><div class="progress" role="progressbar" aria-label="Current step in progress"></div></div><p id="progress-output" class="operation-output">'+esc(progress.output)+'</p>'+(state.progressExpanded?'<pre id="operation-log" class="log" tabindex="0" aria-label="Installation output">'+esc(jobLog(job))+'</pre>':'')+'</section>';
@@ -186,7 +188,7 @@ function progressMarkup(){
 function operationProgress(job){
   const last=[...job.events].reverse().find(e=>e.title)||{};
   const line=[...job.events].reverse().find(e=>e.type==="log"&&e.text.trim());
-  return {title:last.title||({preview:"Preparing Installation",apply:"Installing WanGP",environment_usage:"Checking Environments",remove_version:"Removing Saved Version",recover:"Recovering Installation",demo:"Preparing Test Installation",register:"Reading Installation",sources:"Finding WanGP Versions",catalog:"Reading Installation Configuration"}[job.action]),
+  return {title:last.title||({preview:"Preparing Installation",apply:"Installing WanGP",environment_usage:"Checking Environments",manager_storage:"Checking Storage",remove_version:"Removing Saved Version",recover:"Recovering Installation",demo:"Preparing Test Installation",register:"Reading Installation",sources:"Finding WanGP Versions",catalog:"Reading Installation Configuration"}[job.action]),
     message:last.message||({building_environment:"Creating Python and downloading the required packages.",validating_environment:"Checking installed packages and GPU compatibility.",caching_release:"Saving source files for installation and rollback.",backing_up:"Saving the previous version before applying changes.",activating:"Activating the prepared version."}[last.phase])||"Working… Live output appears below as it becomes available.",
     total:Number.isFinite(last.total)&&last.total>0?last.total:null,completed:Math.max(0,last.completed||0),
     output:line?line.text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,"").split(/[\r\n]+/).filter(x=>x.trim()).at(-1)?.slice(-220)||"":""};
@@ -216,12 +218,12 @@ function render(){
   const scroll=document.scrollingElement;
   if(state.renderedView)state.scrollPositions.set(state.renderedView,scroll?.scrollTop||0);
   const logPositions=["server-log","live-log","operation-log"].map(id=>{const node=document.getElementById(id);return node?{id,top:node.scrollTop,bottom:node.scrollTop+node.clientHeight>=node.scrollHeight-30}:null;}).filter(Boolean);
-  if(!state.preferences.installations.length&&state.page!=="preferences"){state.page="install";selectFlow("install");}
+  if(!state.preferences.installations.length&&!["preferences","storage"].includes(state.page)){state.page="install";selectFlow("install");}
   const nextView=viewKey(),sameView=state.renderedView===nextView;
   const scrollTop=state.scrollPositions.get(nextView)||0;
   state.renderedView=nextView;
-  const nav=[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]
-    .filter(([page])=>state.preferences.installations.length||page==="install"||page==="preferences");
+  const nav=[["overview","home","Overview"],["install","install","Install / Add"],["maintenance","maintain","Update WanGP"],["storage","storage","Storage"],["diagnostics","diagnostic","Diagnostics"],["activity","activity","Activity"],["preferences","settings","Preferences"]]
+    .filter(([page])=>state.preferences.installations.length||["install","preferences","storage"].includes(page));
   document.querySelector("#app").innerHTML=html(
     '<div class="shell" {shellState}><aside class="sidebar"><div class="brand"><img class="brand-icon" src="manager.png" alt=""><div><div class="brand-name">WanGP</div><div class="brand-sub">Manager</div></div></div><div class="nav-label">YOUR INSTALLATIONS</div><nav class="nav">{nav}</nav><div class="sidebar-bottom"><div><span class="dot {warn}"></span>{runtime}</div><div class="badge-label">VERSION {version} · EXPERIMENTAL</div>{managerNew}{star}</div></aside><main class="main"><header class="topbar"><div class="breadcrumb">WanGP Manager / <strong>{page}</strong></div><div class="topbar-tools">{picker}{toggle}</div></header><div class="content">{error}{message}{progress}{content}</div></main></div>{expandedConsole}<dialog id="close-dialog"><h2>Work is still running</h2><p>Keep Manager open, or stop its servers and cancel active operations before exiting. Interrupted installation work can be recovered when you return.</p><div class="actions">{keep}{exit}</div></dialog>',{
       shellState:state.consoleExpanded?'inert aria-hidden="true"':"",
@@ -232,10 +234,10 @@ function render(){
       star:button("github-star","★ Star WanGP on GitHub","text-link small manager-new",false,'title="Opens the WanGP project page in your browser"'),
       page:nav.find(x=>x[0]===state.page)?.[2],
       toggle:iconButton("toggle-theme",dark?"sun":"moon",dark?"Switch to light mode":"Switch to dark mode",state.savingPreferences||state.runtime_error,'id="toggle-theme"'),
-      picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation" '+disabled(busyJob()||state.preparing)+'>'+installationOptions()+'</select>':'<span class="pill">WanGP installations</span>',
+      picker:state.preferences.installations.length?'<select id="installation-picker" aria-label="Active installation" '+disabled(busyJob()||state.preparing||state.forgetting)+'>'+installationOptions()+'</select>':'<span class="pill">WanGP installations</span>',
       error:state.runtime_error?notice(esc(state.runtime_error),"error"):"",
       message:state.message?'<div class="toast notice '+state.message.type+'" role="'+(state.message.type==="error"?'alert':'status')+'"><div class="row"><span>'+esc(state.message.text)+'</span>'+button("dismiss","×","quiet small",false,'aria-label="Dismiss notification"')+'</div></div>':"",
-      progress:progressMarkup(),content:({overview,install,maintenance,diagnostics,activity,preferences}[state.page])(),
+      progress:progressMarkup(),content:({overview,install,maintenance,storage:storagePage,diagnostics,activity,preferences}[state.page])(),
       keep:button("keep-open","Keep working"),exit:button("exit","Stop and exit","danger")
     });
   for(const panel of document.querySelectorAll?.("details[data-panel]")||[]){
@@ -309,7 +311,7 @@ function installForm(maintaining){
     button('refresh-hardware','Refresh hardware','small',busyJob())+
     '</section><section class="install-step" aria-labelledby="destination-step"><div class="form-title"><span class="step">3</span><div><h3 id="destination-step">'+(maintaining?'Update options':'Choose where to install')+'</h3><p class="hint">'+(maintaining?'Keep the current environment when compatible, or create a separate one.':'Python and packages will be installed automatically in this folder.')+'</p></div></div>'+
     (!maintaining?field('form','root','Installation folder','Choose a new or empty folder','folder'):
-      '<div class="grid2">'+selectField('operation','Action',[["switch-version","Switch version / downgrade"],["update","Update"],...(selected()?.ownership==="managed"?[["repair","Repair missing files and rebuild"]]:[])],form.operation)+selectField('environment','Environment',[["auto","Automatic"],["current","Reuse current (if compatible)"],["new","Create a new environment"]],form.environment)+'</div>')+
+      '<div class="grid2">'+selectField('operation','Action',[["switch-version","Switch version / downgrade"],["update","Update"],...(selected()?.ownership==="managed"?[["repair","Repair files and rebuild environment"]]:[])],form.operation)+selectField('environment','Environment',[["auto","Automatic"],["current","Reuse current (if compatible)"],["new","Create a new environment"]],form.environment)+'</div>')+
     '<label class="check recommended-components"><input type="checkbox" data-group="form" data-key="extras" '+(form.extras?'checked':'')+'>Include recommended optional components</label>'+
     '<div class="form-footer"><p class="hint">'+(state.preview?'Preparation is complete. The summary is below; use '+applyLabel(state.preview.plan)+' in the bottom bar to continue.':(online?'Downloads WanGP source':'Reads the selected source')+' and resolves compatible packages. Some package metadata or wheels may also download. Installation starts only when you confirm the prepared result.')+'</p>'+(!state.preview?button('preview',maintaining?'Prepare changes':online?'Download and prepare':'Prepare installation','primary',!ready||(!maintaining&&!form.root)||busyJob()||server()||state.runtime_error):'')+'</div></section></div></fieldset>';
 }
@@ -325,9 +327,13 @@ function kernelReview(plan){
 }
 function review(){
   const data=state.preview;if(!data)return "";const p=data.plan;
-  return html('<section class="card review" id="installation-review"><div class="row"><h2>Prepared changes</h2><span class="pill purple">{operation}</span></div><p class="path">{root}</p><div class="review-summary"><div><span>Target version</span><strong>{version}</strong></div><div><span>Environment</span><strong>{environment}</strong></div><div><span>Source files</span><strong>{count}</strong></div></div>{kernels}<p class="hint">{checkpoint} Your application settings and media are preserved.</p><details><summary>Show affected files</summary><pre>{changes}</pre></details><div class="actions">{discard}</div></section>',{
-    operation:esc(p.operation),root:esc(p.installation_root),version:esc(p.target_release_id),kernels:kernelReview(p),environment:p.kernel_changes?kernelAction(p):p.reuse_environment?(p.operation==="rollback"?"Restore saved environment":"Reuse validated environment"):p.environment_kind==="conda"?"Update a separate Conda clone":"Build a new environment",count:p.changes.length+" change"+(p.changes.length===1?"":"s"),
-    checkpoint:p.previous_release_id?"Current version "+esc(p.previous_release_id)+" will remain available as a rollback checkpoint.":"A new managed installation will be created.",
+  const modified=p.modified_files?.length||0;
+  const affected=modified?(modified===p.changes.length?"modified":"modified or missing"):"missing";
+  const repair=data.needs_repair?notice("Update paused. Choose Repair to restore the "+affected+" files, then retry the update."):"";
+  const backup=modified?'<p>Manager will back up '+modified+' modified file'+(modified===1?'':'s')+' before replacement.</p><p class="path">'+esc(p.backup_directory)+'</p>':"";
+  return repair+html('<section class="card review" id="installation-review"><div class="row"><h2>Prepared changes</h2><span class="pill purple">{operation}</span></div><p class="path">{root}</p><div class="review-summary"><div><span>Target version</span><strong>{version}</strong></div><div><span>Environment</span><strong>{environment}</strong></div><div><span>Source files</span><strong>{count}</strong></div></div>{kernels}{backup}<p class="hint">{checkpoint} Your application settings and media are preserved.</p><details><summary>Show affected files</summary><pre>{changes}</pre></details><div class="actions">{discard}</div></section>',{
+    operation:esc(p.operation),root:esc(p.installation_root),version:esc(p.target_release_id),kernels:kernelReview(p),backup,environment:p.source_only?"Unchanged":p.kernel_changes?kernelAction(p):p.reuse_environment?(p.operation==="rollback"?"Restore saved environment":"Reuse validated environment"):p.environment_kind==="conda"?"Update a separate Conda clone":"Build a new environment",count:p.changes.length+" change"+(p.changes.length===1?"":"s"),
+    checkpoint:p.source_only?"Repair uses the cached copy of the installed version.":p.previous_release_id?"Current version "+esc(p.previous_release_id)+" will remain available as a rollback checkpoint.":"A new managed installation will be created.",
     changes:p.changes.slice(0,100).map(x=>(x.before?x.after?"Change":"Remove":"Add")+"  "+esc(x.path)).join("\n")+(p.changes.length>100?"\n… and "+(p.changes.length-100)+" more":""),
     discard:button("discard-preview","Discard prepared changes","quiet",busyJob())
   });
@@ -340,6 +346,7 @@ function maintenance(){
     (usesConda(item)?notice("Conda updates reuse your current environment when compatible. Manager can update eligible WanGP kernels in place. Other package changes require a separate clone. Stop WanGP and save or stash tracked source edits before updating."):"")+
     (server()?notice("Stop this installation before changing its version or environment."):"")+
     (item.pending_operation?notice("An interrupted operation needs recovery before this installation can launch. "+button("recover","Recover now"),"error"):"")+
+    (item.ownership==="managed"&&!state.preview?'<section class="card"><div class="row"><h2>Repair installed files</h2>'+button("repair-source","Review repair","small",server()||busyJob()||state.preparing||item.pending_operation)+'</div><p class="hint">Restore missing or edited WanGP files from this local release. Your environment, settings and media stay in place.</p></section>':"")+
     '<details data-panel="advanced" class="card version-options"><summary>Choose another version or change dependencies</summary>'+installForm(true)+'</details>'+
     '<section id="saved-versions" class="card history"><div class="row"><h2>Saved versions and rollback</h2><div class="actions no-margin">'+
     (state.versions.length>1?button("scan-environments","Scan disk usage","small",busyJob()):"")+button("versions","Refresh history","small",server()||busyJob())+'</div></div>'+
@@ -352,6 +359,78 @@ function diskSize(bytes){
   let unit=0;
   while(bytes>=1024&&unit<units.length-1){bytes/=1024;unit++;}
   return bytes.toLocaleString(undefined,{maximumFractionDigits:2})+" "+units[unit];
+}
+function installationList(){
+  return state.preferences.installations.map(item=>{
+    const root=item.root,attr='data-root="'+esc(root)+'"';
+    const running=[...state.jobs.values()].some(job=>job.action==="launch"&&!job.done&&job.args?.root===root);
+    const locked=state.forgetting||state.preparing||busyJob()||running||state.runtime_error||state.runtime_pending;
+    const review=state.forgetRoot===root;
+    return '<div class="storage-item"><div class="storage-line"><div><strong>'+esc(item.name||root)+'</strong> '+
+      (root===state.preferences.selected?'<span class="pill purple">Selected</span>':'')+
+      '<div class="path">'+esc(root)+'</div></div>'+
+      (running?'<span class="pill">Running</span>':review?'':button("forget","Forget installation","small",locked,attr))+'</div>'+
+      (review?notice('<strong>Forget this installation?</strong> Manager will remove it from the list and leave all files in place. '+
+        'Future cleanup will no longer check its shared environments. If the drive is temporarily offline, reconnect it instead.'+
+        '<div class="actions">'+button("cancel-forget","Cancel","small",state.forgetting)+
+        button("confirm-forget","Forget installation","danger small",locked,attr)+'</div>'):'')+'</div>';
+  }).join("");
+}
+function storagePage(){
+  const blocked=busyJob()||state.preparing||state.forgetting||state.runtime_error;
+  const rows=state.disk?.rows;
+  const list=(rows||[]).map(row=>{
+    const attr='data-category="'+esc(row.key)+'"', isPreview=row.action==="previews";
+    const action=isPreview?"Remove old previews":"Prune cache";
+    const locked=blocked||server();
+    const review=row.action&&state.diskReview===row.key;
+    const detail=isPreview?'Remove '+row.expired+' unused preview'+(row.expired===1?'':'s')+' older than seven days? Open plans and saved versions are kept.':
+      'Run uv cache prune here? It removes dangling package files and cached build environments. Packages may need to download again.';
+    return '<div class="storage-item"><div class="storage-line"><div><strong>'+esc(row.label)+'</strong><div class="path">'+esc(row.path)+'</div></div>'+
+      '<span class="storage-size">'+(row.bytes===null?'Unavailable':diskSize(row.bytes))+'</span>'+
+      (row.action&&!review?button("review-storage",action,"small",locked,attr):'')+'</div>'+
+      (row.error?'<p class="hint">'+esc(row.error)+'</p>':'')+
+      (review?notice(detail+'<div class="actions">'+button("cancel-storage","Cancel","small",blocked)+
+        button("clean-storage",action,"danger small",locked,attr)+'</div>'):'')+'</div>';
+  }).join("");
+  return heading("STORAGE","Disk usage","Check Manager folders and the selected installation. Shared files can count toward more than one folder.")+
+    '<section class="card env-panel"><div class="row"><h2>Manager and installation files</h2>'+
+    button("scan-storage",rows?"Scan again":"Scan disk usage","primary small",blocked)+'</div>'+
+    '<p class="hint">Manager prepares updates on the installation drive and clears unused previews older than seven days when you prepare a new plan.</p>'+
+    (server()?notice("Stop WanGP before cleaning caches or previews."):"")+list+
+    '<p class="hint">For temporary uploads and video previews, open WanGP → Configuration → Outputs → Gradio Media Cache → Check Cache Size.</p></section>'+
+    '<section class="card env-panel"><h2>Registered installations</h2><p class="hint">Forgetting an installation only removes its entry from Manager. You can add it again from Install / Add.</p>'+
+    (installationList()||'<p>No registered installations.</p>')+'</section>';
+}
+async function scanStorage(clean=null){
+  const root=selected()?.root||null;
+  if(clean&&(!state.disk?.rows.some(row=>row.key===clean&&row.action)||root!==state.disk.root))return;
+  state.diskReview=null;state.forgetRoot=null;state.message=null;
+  const result=await run("manager_storage",{root,clean});
+  if(state.page!=="storage"||(selected()?.root||null)!==root)return;
+  state.disk=result;
+  if(clean)notify("Cleanup finished. Folder sizes have been refreshed.");
+  else render();
+}
+async function forgetInstallation(root){
+  if(state.forgetting||!root||root!==state.forgetRoot)return;
+  state.forgetting=true;render();
+  try{
+    const previous=state.preferences.selected, wasReviewing=!!state.storage, wasScanned=!!state.disk;
+    state.preferences=await invoke("forget_installation",{root});
+    state.forgetRoot=null;state.storage=null;state.disk=null;state.diskReview=null;
+    for(const flow of state.flows.values())if(flow.preview?.plan?.installation_root===root)flow.preview=null;
+    const key="maintenance:"+root;
+    if(state.flowKey===key)selectFlow("install");
+    state.flows.delete(key);
+    if(previous!==state.preferences.selected){
+      state.inspection=null;state.versions=[];state.retention=null;
+      if(state.page==="maintenance"&&selected())await navigate("maintenance");
+    }
+    if(wasReviewing&&state.page==="maintenance"&&selected()&&canMaintain(selected()))await showEnvironments();
+    if(wasScanned&&state.page==="storage")await scanStorage();
+    notify("Removed "+root+" from Manager. All files were left in place.");
+  }finally{state.forgetting=false;render();}
 }
 function environmentRow(group,storage,locked){
   const badges=[];
@@ -397,7 +476,8 @@ function environmentPanel(item){
   const locked=off||server()||storage.warnings.length;
   const unused=storage.environments.filter(group=>group.unused);
   return start+'<p class="hint">Manager checks registered installations, saved versions and named CLI environments. Select saved versions here to preview removal from this installation.</p>'+
-    (storage.warnings.length?notice("Cleanup is unavailable until Manager can check all installations. "+storage.warnings.map(esc).join("<br>"),"error"):"")+
+    (storage.warnings.length?notice("Cleanup is unavailable until Manager can check all installations. "+storage.warnings.map(esc).join("<br>"),"error")+
+      '<p class="hint">Reconnect temporarily unavailable drives. If you permanently removed an installation, you can forget it below.</p>'+installationList():"")+
     (storage.environments.map(group=>environmentRow(group,storage,locked||storage.review)).join("")||'<p>No environments found.</p>')+
     (storage.review?cleanupReview(storage.review,locked):'<div class="actions">'+
       button("review-versions","Remove selected versions ("+storage.keys.size+")","small",locked||!storage.keys.size)+
@@ -509,7 +589,7 @@ function savedAppPreferences(){
   const p=state.preferences;
   return {port:String(p.port),app_without_gpu:!!p.app_without_gpu,app_window_mode:p.app_window_mode??"windowed",
     theme:p.theme??"system",theme_in_browser:p.theme_in_browser??true,check_updates_on_startup:p.check_updates_on_startup??true,
-    update_kernel_wheels:p.update_kernel_wheels??true};
+    update_kernel_wheels:p.update_kernel_wheels??true,restore_modified_on_repair:p.restore_modified_on_repair??false};
 }
 function preferencesDirty(){
   return !!state.authenticationDraft.password
@@ -538,7 +618,9 @@ function preferences(){
     launchOption('listen','Accessible on the local network','Connect from another device on your network. Adds --listen.')+'</section>'+
     '<section class="card"><h2>Updates</h2><div class="field"><label class="check" for="check-updates-on-startup"><input id="check-updates-on-startup" type="checkbox" data-group="preferencesDraft" data-key="check_updates_on_startup" '+(state.preferencesDraft.check_updates_on_startup?'checked':'')+'>Check for updates on startup</label>'+
     '<p class="hint">Check WanGP and Manager in the background. You can always check each one manually from Overview.</p></div>'+
-    '<label class="check" for="update-kernels"><input id="update-kernels" type="checkbox" data-group="preferencesDraft" data-key="update_kernel_wheels" '+(state.preferencesDraft.update_kernel_wheels?'checked':'')+'>Update compatible WanGP kernels in place</label><p class="hint">When only WanGP kernel wheels need upgrading, Automatic keeps the same private environment and saves the previous kernels for rollback. Turn this off to create a separate environment for package changes.</p></section>'+
+    '<label class="check" for="update-kernels"><input id="update-kernels" type="checkbox" data-group="preferencesDraft" data-key="update_kernel_wheels" '+(state.preferencesDraft.update_kernel_wheels?'checked':'')+'>Update compatible WanGP kernels in place</label><p class="hint">When only WanGP kernel wheels need upgrading, Automatic keeps the same private environment and saves the previous kernels for rollback. Turn this off to create a separate environment for package changes.</p>'+
+    '<label class="check" for="restore-modified"><input id="restore-modified" type="checkbox" data-group="preferencesDraft" data-key="restore_modified_on_repair" '+(state.preferencesDraft.restore_modified_on_repair?'checked':'')+'>Automatically restore modified files during Repair</label>'+
+    '<p class="hint">Manager backs up local edits before replacing them. Leave this off to review and confirm replacements. Updates always stop if a repair is needed.</p></section>'+
     '<section class="card"><h2>App window</h2><div class="field"><label for="app-window-mode">Window mode</label><select id="app-window-mode" data-group="preferencesDraft" data-key="app_window_mode">'+
     option('windowed','Windowed',state.preferencesDraft.app_window_mode)+option('maximized','Maximized',state.preferencesDraft.app_window_mode)+option('fullscreen','Full screen',state.preferencesDraft.app_window_mode)+'</select>'+
     '<p class="hint">Applies when Open in App creates a window. In full screen, press Alt+F4 to close the window and keep the server running.</p></div>'+
@@ -567,6 +649,9 @@ const backgroundJob=action=>["inspect","hardware","manager_update","latest_versi
 async function run(action,args={}){
   if(state.runtime_pending)await state.runtimeCheck;
   if(state.runtime_error)throw new Error(state.runtime_error);
+  if(action==="preview"||action==="manager_storage"){
+    args={...args,protected:[...state.flows.values()].map(flow=>flow.preview?.preview_id).filter(Boolean)};
+  }
   const id=await invoke("start_job",{action,args}),existing=state.jobs.get(id);
   state.jobs.set(id,{id,action,done:false,events:[],...existing,args});
   if(!backgroundJob(action))render();
@@ -620,9 +705,27 @@ function launchWanGP(item){
     else render();
   }).catch(error=>failed(error.message||String(error)));
 }
+function confirmRestoration(plan){
+  const dialog=document.createElement("dialog");
+  dialog.setAttribute("aria-labelledby","repair-title");
+  dialog.innerHTML='<form method="dialog"><h2 id="repair-title">Replace modified WanGP files?</h2>'+
+    '<p>Repair will replace these files with the installed version.</p><pre class="repair-files">'+plan.modified_files.map(esc).join("\n")+
+    '</pre><p>Manager will save your edits here before replacing the files.</p><p class="path">'+esc(plan.backup_directory)+'</p>'+
+    '<div class="actions"><button value="cancel" autofocus>Cancel</button><button class="primary" value="restore">Back up and replace</button></div></form>';
+  document.body.append(dialog);
+  return new Promise(resolve=>{
+    dialog.addEventListener("close",()=>{dialog.remove();resolve(dialog.returnValue==="restore");},{once:true});
+    dialog.showModal();
+  });
+}
 async function applyPrepared(flow,preview){
   const page=state.page,root=preview.plan.installation_root;
-  const result=await run("apply",{preview_id:preview.preview_id});
+  const args={preview_id:preview.preview_id};
+  if(preview.plan.modified_files?.length&&!state.preferences.restore_modified_on_repair){
+    if(!await confirmRestoration(preview.plan)||flow.preview!==preview||currentFlow()!==flow||selected()?.root!==root||server()||busyJob())return;
+    args.restore_modified=preview.preview_id;
+  }
+  const result=await run("apply",args);
   if(flow.preview===preview)flow.preview=null;
   const item=result.installation;
   if(result.status!=="succeeded"||!item)throw new Error("Installation could not be verified. Check Activity before starting WanGP.");
@@ -631,7 +734,7 @@ async function applyPrepared(flow,preview){
   const start=preview.startAfter&&item.root===root&&item.root===selected()?.root&&!item.pending_operation&&item.release===preview.plan.target_release_id;
   if(start)launchWanGP(item);
   const cleanup=result.cleanup,warning=result.cleanup_warning;
-  const message=start?"WanGP was updated. Starting…":"Installation changes completed. The installed version is ready to launch.";
+  const message=preview.plan.operation==="repair"?"Repair completed."+(preview.needs_repair?" You can retry the update now.":"")+(preview.plan.backup_directory?" Local edits saved in "+preview.plan.backup_directory:""):start?"WanGP was updated. Starting…":"Installation changes completed. The installed version is ready to launch.";
   notify(message+(warning?" Automatic cleanup did not finish. "+warning:cleanup?" Removed "+cleanup.versions_removed+" older rollback point"+(cleanup.versions_removed===1?".":"s."):""),warning?"error":"success");
   if(state.page==="overview"){
     if(!state.latest||preview.plan.operation==="install")autoCheckWanGP();
@@ -655,6 +758,11 @@ async function prepareLatest(startAfter){
       environment:"auto",device:gpu.id,profile:gpu.profile,extras:true});
     if(!stillHere())return;
     const plan=preview.plan;
+    if(preview.needs_repair&&plan.operation==="repair"&&plan.installation_root===item.root){
+      selectFlow("maintenance");
+      state.preview=preview;state.page="maintenance";state.scrollPositions.set("maintenance",0);
+      return;
+    }
     if(plan.operation!=="update"||plan.installation_root!==item.root||!plan.target_release_id.endsWith("-"+source.commit.slice(0,12)))
       throw new Error("The prepared update does not match the selected installation and build. Check for updates again.");
     preview.startAfter=startAfter;
@@ -763,6 +871,7 @@ async function changeRetention(args){
   notify(args.checkpoint?(args.pinned?"Version pinned.":"Version unpinned."):"Rollback settings saved for this installation.");
 }
 async function navigate(page){
+  state.forgetRoot=null;state.diskReview=null;state.disk=null;
   state.page=page;state.registerView=false;state.message=null;state.storage=null;selectFlow(page);
   if(state.catalog&&["install","maintenance"].includes(page))inferProfile();
   render();
@@ -826,6 +935,13 @@ document.addEventListener("click",async event=>{
   const action=el.dataset.action;
   try{
     if(action==="navigate")await navigate(el.dataset.page);
+    else if(action==="forget"){state.diskReview=null;state.forgetRoot=el.dataset.root;render();}
+    else if(action==="cancel-forget"){state.forgetRoot=null;render();}
+    else if(action==="confirm-forget")await forgetInstallation(el.dataset.root);
+    else if(action==="scan-storage")await scanStorage();
+    else if(action==="review-storage"){state.forgetRoot=null;state.diskReview=el.dataset.category;render();}
+    else if(action==="cancel-storage"){state.diskReview=null;render();}
+    else if(action==="clean-storage"&&state.diskReview===el.dataset.category)await scanStorage(el.dataset.category);
     else if(action==="toggle-theme"){
       const theme=document.documentElement.dataset.theme==="dark"?"light":"dark";
       state.savingPreferences=true;
@@ -868,6 +984,12 @@ document.addEventListener("click",async event=>{
       state.page="install";state.registerView=false;state.preview=null;await readCatalog();notify("Test source ready. Choose Prepare installation, then Install test installation to try the sample workflow.");
     }
     else if(action==="demo-version"){state.form.source=el.dataset.source;state.preview=null;await readCatalog();}
+    else if(action==="repair-source"){
+      const flow=currentFlow();
+      const preview=await run("preview",{root:selected().root,operation:"repair",source_only:true});
+      if(preview.plan.changes.length){flow.preview=preview;render();}
+      else notify("All installed WanGP files match the cached version.");
+    }
     else if(action==="preview")await prepareUpdate();
     else if(action==="prepare-latest"||action==="update-start")await prepareLatest(action==="update-start");
     else if(action==="apply")await applyPrepared(currentFlow(),state.preview);
@@ -923,7 +1045,7 @@ document.addEventListener("click",async event=>{
         const kernelPolicyChanged=kernels!==(state.preferences.update_kernel_wheels??true);
         const draft=state.preferencesDraft;
         state.preferences=await invoke("set_launch_options",{options:{...state.launchDraft},password:state.authenticationDraft.password||null,port,
-          appWithoutGpu:!!draft.app_without_gpu,appWindowMode:draft.app_window_mode,updateKernelWheels:kernels,
+          appWithoutGpu:!!draft.app_without_gpu,appWindowMode:draft.app_window_mode,updateKernelWheels:kernels,restoreModifiedOnRepair:!!draft.restore_modified_on_repair,
           theme:draft.theme,themeInBrowser:draft.theme_in_browser,checkUpdatesOnStartup:draft.check_updates_on_startup});
         if(kernelPolicyChanged)for(const flow of state.flows.values())if(flow.preview?.plan?.operation==="update")flow.preview=null;
         state.authenticationDraft.password="";state.launchDraft=savedLaunchOptions();state.preferencesDraft=savedAppPreferences();
@@ -958,7 +1080,7 @@ await listen("manager:job",({payload:{id,action,event}})=>{
 });
 await listen("manager:registry",({payload})=>{
   if(payload.selected!==state.preferences.selected){state.inspection=null;state.versions=[];state.retention=null;}
-  state.preferences=payload;state.storage=null;render();
+  state.preferences=payload;state.storage=null;state.disk=null;state.diskReview=null;state.forgetRoot=null;render();
 });
 await listen("manager:close-requested",()=>document.querySelector("#close-dialog").showModal());
 systemDark?.addEventListener("change",()=>{

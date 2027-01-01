@@ -16,7 +16,12 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, SetRetention, EnvironmentUsage, RemoveVersion, Launch, Demo }
+enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, SetRetention, EnvironmentUsage, ManagerStorage, RemoveVersion, Launch, Demo }
+
+fn uses_storage(action: &Action) -> bool {
+    matches!(action, Action::Register | Action::Preview | Action::Apply | Action::Recover | Action::SetRetention
+        | Action::EnvironmentUsage | Action::ManagerStorage | Action::RemoveVersion)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -93,6 +98,8 @@ struct Preferences {
     app_without_gpu: bool,
     #[serde(default = "enabled_by_default")]
     update_kernel_wheels: bool,
+    #[serde(default)]
+    restore_modified_on_repair: bool,
     /// The project page was opened from Manager: each launch tells WanGP, which then no longer asks for a star.
     /// Also set by an answer to the star card of the first 0.1.16 files, either way, so that nobody is asked again.
     #[serde(default, alias = "star_prompt_answered")]
@@ -106,7 +113,7 @@ impl Default for Preferences {
             launch_options: LaunchOptions::default(), authentication_secret: None,
             app_window_mode: AppWindowMode::default(), app_without_gpu: false,
             theme: Appearance::System, theme_in_browser: true, check_updates_on_startup: true,
-            update_kernel_wheels: true, github_opened: false,
+            update_kernel_wheels: true, restore_modified_on_repair: false, github_opened: false,
         }
     }
 }
@@ -427,6 +434,14 @@ fn start_job(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<A
     }
     let mut jobs = state.jobs.lock().unwrap();
     if jobs.values().filter(|job| !job.snapshot.lock().unwrap().done).count() >= 8 { return Err("Wait for another operation to finish".into()); }
+    if jobs.values().any(|job| {
+        let other = job.snapshot.lock().unwrap();
+        !other.done && ((matches!(action, Action::ManagerStorage) && uses_storage(&other.action))
+            || (matches!(other.action, Action::ManagerStorage) && uses_storage(&action))
+            || (matches!(action, Action::Preview | Action::Apply) && matches!(other.action, Action::Preview | Action::Apply)))
+    }) {
+        return Err("Wait for the current storage or installation operation to finish.".into());
+    }
     // Worker cleanup reads the registered roots from preferences. An in-flight
     // registration or activation publishes its new environment in finish().
     let changes_registry = |action: &Action| matches!(action, Action::Register | Action::Apply | Action::Recover);
@@ -481,6 +496,36 @@ fn select_installation(window: WebviewWindow, state: tauri::State<AppState>, roo
     let mut next = preferences.clone(); next.selected = Some(root);
     save_preferences(&state, &next)?; *preferences = next; Ok(())
 }
+fn without_installation(current: &Preferences, root: &str) -> Result<Preferences, String> {
+    // A disconnected drive cannot be canonicalized. Match the exact registered name without probing the disk.
+    let mut next = current.clone();
+    next.installations.retain(|entry| entry["root"] != root);
+    if next.installations.len() == current.installations.len() { return Err("Unknown installation".into()); }
+    if next.selected.as_deref() == Some(root) || next.selected.is_none() {
+        next.selected = next.installations.first().and_then(|item| item["root"].as_str()).map(str::to_owned);
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+fn forget_installation(window: WebviewWindow, state: tauri::State<AppState>, root: String) -> Result<Value, String> {
+    authorize(&window)?;
+    require_verified(&state.runtime_check)?;
+    // Hold the same guard as start_job through the atomic preferences write.
+    let jobs = state.jobs.lock().unwrap();
+    if jobs.values().any(|job| {
+        let s = job.snapshot.lock().unwrap();
+        !s.done && (uses_storage(&s.action) || (matches!(s.action, Action::Launch) && s.args["root"] == root))
+    }) {
+        return Err("Stop this installation and wait for maintenance to finish before forgetting it.".into());
+    }
+    let mut preferences = state.preferences.lock().unwrap();
+    let next = without_installation(&preferences, &root)?;
+    save_preferences(&state, &next)?;
+    *preferences = next;
+    Ok(preferences_view(&preferences))
+}
+
 #[tauri::command]
 fn set_port(window: WebviewWindow, state: tauri::State<AppState>, port: u16) -> Result<(), String> {
     authorize(&window)?;
@@ -529,7 +574,7 @@ fn set_manager_theme(window: WebviewWindow, state: tauri::State<AppState>, theme
 fn set_launch_options(
     window: WebviewWindow, state: tauri::State<AppState>, options: LaunchOptions,
     password: Option<String>, port: Option<u16>, app_without_gpu: Option<bool>,
-    app_window_mode: Option<AppWindowMode>, update_kernel_wheels: Option<bool>,
+    app_window_mode: Option<AppWindowMode>, update_kernel_wheels: Option<bool>, restore_modified_on_repair: Option<bool>,
     theme: Option<Appearance>, theme_in_browser: Option<bool>, check_updates_on_startup: Option<bool>,
 ) -> Result<Value, String> {
     authorize(&window)?;
@@ -537,6 +582,7 @@ fn set_launch_options(
     let mut next = updated_launch_preferences(&preferences, &state.data, options, password, port)?;
     if let Some(value) = app_without_gpu { next.app_without_gpu = value; }
     if let Some(mode) = app_window_mode { next.app_window_mode = mode; }
+    if let Some(value) = restore_modified_on_repair { next.restore_modified_on_repair = value; }
     if let Some(value) = update_kernel_wheels { next.update_kernel_wheels = value; }
     if let Some(value) = theme { next.theme = value; }
     if let Some(value) = theme_in_browser { next.theme_in_browser = value; }
@@ -735,14 +781,34 @@ mod tests {
         let mut preferences: Preferences = serde_json::from_value(json!({"schema_version":1,"installations":[],"selected":null,"port":7866})).unwrap();
         assert!(preferences.app_window_mode == AppWindowMode::Windowed);
         assert!(preferences.update_kernel_wheels && Preferences::default().update_kernel_wheels);
+        assert!(!preferences.restore_modified_on_repair && !Preferences::default().restore_modified_on_repair);
+        preferences.restore_modified_on_repair = true;
         preferences.update_kernel_wheels = false;
         assert!(!preferences.launch_options.listen && !preferences.launch_options.verbose && !preferences.launch_options.authentication);
         preferences.launch_options = LaunchOptions { listen:true, verbose:true, authentication:true, ..LaunchOptions::default() };
         let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert!(restored.launch_options.listen && restored.launch_options.verbose && restored.launch_options.authentication);
-        assert!(!restored.update_kernel_wheels);
+        assert!(!restored.update_kernel_wheels && restored.restore_modified_on_repair);
         assert!(serde_json::from_value::<LaunchOptions>(json!({"listen":"true"})).is_err());
         assert!(serde_json::from_value::<LaunchOptions>(json!({"extra":"--server-port 1"})).is_err());
+    }
+
+    #[test]
+    fn forgetting_unreachable_installations_preserves_other_settings() {
+        let mut prefs = Preferences::default();
+        prefs.installations = vec![json!({"root":"missing"}), json!({"root":"other","name":"Dev"})];
+        prefs.selected = Some("missing".into());
+        prefs.authentication_secret = Some(vec![1, 2]);
+        assert!(without_installation(&prefs, "miss").is_err());
+        let other = without_installation(&prefs, "other").unwrap();
+        assert_eq!(other.selected.as_deref(), Some("missing"));
+        let kept = without_installation(&prefs, "missing").unwrap();
+        assert_eq!(kept.selected.as_deref(), Some("other"));
+        assert_eq!(kept.installations, vec![prefs.installations[1].clone()]);
+        assert_eq!(kept.authentication_secret, prefs.authentication_secret);
+        assert!(preferences_view(&kept).get("authentication_secret").is_none());
+        let empty = without_installation(&kept, "other").unwrap();
+        assert!(empty.selected.is_none() && empty.installations.is_empty());
     }
 
     #[test]
@@ -972,6 +1038,6 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, set_port, set_launch_options, set_manager_theme, open_server, open_manager_download, open_wangp_notes, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
+        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, forget_installation, set_port, set_launch_options, set_manager_theme, open_server, open_manager_download, open_wangp_notes, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
         .run(context).expect("Unable to start WanGP Manager");
 }

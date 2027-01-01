@@ -11,6 +11,7 @@ import re
 import datetime
 from typing import Callable, Dict, Any, Optional, List, Union, Set
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 import gradio as gr
 import traceback
 import subprocess
@@ -21,6 +22,7 @@ import json
 from shared.utils.config_store import config_lock, write_config
 from shared.utils.files_locator import is_safe_filename
 import requests
+from packaging.version import InvalidVersion, Version
 from tqdm import tqdm
 from shared.extra_settings import _CUSTOM_SETTINGS_MAX as CUSTOM_SETTINGS_MAX
 from shared.utils.bundled_apps import migrate_featured_apps
@@ -158,6 +160,16 @@ def plugin_navigation(plugin_id, plugin, config=None):
 
 
 @dataclass(frozen=True)
+class WorkspaceSession:
+    """A saved Deepy conversation owned by a plugin. Only the app-relative query or fragment reaches the browser."""
+    folder: Path
+    directory: Path
+    location: str = ""
+    title: str = ""
+    documents: Optional[Path] = None
+
+
+@dataclass(frozen=True)
 class WorkspaceProvider:
     label: str
     owns_folder: Callable
@@ -167,6 +179,9 @@ class WorkspaceProvider:
     plugin_icon: Optional[str] = None
     picker_image: Optional[str] = None
     legacy_icon: Optional[Callable] = None
+    history_sessions: Optional[Callable] = None
+    app_name: str = ""
+    app_path: str = ""
 
 
 _ACTIVE_WORKSPACE_PROVIDERS: Dict[str, WorkspaceProvider] = {}
@@ -351,22 +366,26 @@ def _parse_date(value: Any) -> Optional[datetime.datetime]:
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
-        return datetime.datetime.fromisoformat(text)
+        date = datetime.datetime.fromisoformat(text)
+        return date.astimezone(datetime.timezone.utc).replace(tzinfo=None) if date.tzinfo else date
     except ValueError:
         return None
 
 def compare_release_metadata(left: Dict[str, Any], right: Dict[str, Any]) -> int:
+    # Catalog dates can be the day an entry was listed. They cannot establish
+    # that an equal or older numbered release is an update.
+    versions = [str(entry.get("version") or "").strip() for entry in (left, right)]
+    if all(re.search(r"\d", version) for version in versions):
+        try:
+            a, b = map(Version, versions)
+        except InvalidVersion:
+            return compare_versions(*versions)
+        return (a > b) - (a < b)
     left_date = _parse_date(left.get("date"))
     right_date = _parse_date(right.get("date"))
-    if left_date or right_date:
-        if left_date and right_date:
-            if left_date != right_date:
-                return 1 if left_date > right_date else -1
-        elif left_date:
-            return 1
-        else:
-            return -1
-    return compare_versions(left.get("version", ""), right.get("version", ""))
+    if left_date and right_date:
+        return (left_date > right_date) - (left_date < right_date)
+    return 0
 
 def is_wangp_compatible(required_version: str, current_version: str) -> bool:
     if not _has_value(required_version):
@@ -519,6 +538,7 @@ class WAN2GPPlugin:
         self._custom_js_snippets: List[str] = []
         self._workspace_providers: Dict[str, WorkspaceProvider] = {}
         self._deepy_plugin_id = ""
+        self._plugin_manager: PluginManager | None = None
         self._deepy_prime_instructions = ""
         self._deepy_prime_tools: List[PluginDeepyTool] = []
         self._deepy_zero_tools: List[PluginDeepyTool] = []
@@ -569,6 +589,16 @@ class WAN2GPPlugin:
         from shared.deepy.plugin_jobs import DeepyClient
         return DeepyClient(self.name, workspace_icon=self.deepy_workspace_icon, chat_name=self.deepy_chat_name,
                            plugin_id=self._deepy_plugin_id, instructions=self._deepy_prime_instructions)
+
+    def app_api(self, app_id: str):
+        """What another app offers to plugins, such as "showrunner" (its plugin folder), or None when it is disabled or offers nothing. Every
+        plugin is loaded from post_ui_setup on: do not ask in setup_ui."""
+        app = self._plugin_manager.plugins.get(app_id)
+        return app.plugin_api(self) if app is not None else None
+
+    def plugin_api(self, plugin):
+        """Override it to offer an API to other plugins: the object app_api gives to plugin, the one asking."""
+        return None
 
     def sync_form(self, name, components, **kwargs):
         """Register a plugin form; request the shared 'state' component in setup_ui."""
@@ -646,8 +676,8 @@ class WAN2GPPlugin:
         return definition.function
 
     def register_workspace_provider(self, owns_folder, prepare_delete, *, group="default", label=None, legacy_title=None,
-                                    icon=None, picker_svg=None, legacy_icon=None):
-        """Register a manager filter. prepare_delete(Path) returns (warning, stable target ids, delete callback)."""
+                                    icon=None, picker_svg=None, legacy_icon=None, history_sessions=None):
+        """Register a manager filter. history_sessions(folders) yields WorkspaceSession entries for the supplied gallery folders."""
         if not re.fullmatch(r"[a-z0-9_-]+", group) or group in self._workspace_providers:
             raise ValueError("Choose a unique workspace group for this plugin.")
         if not callable(owns_folder) or not callable(prepare_delete):
@@ -656,6 +686,8 @@ class WAN2GPPlugin:
             raise ValueError("The legacy workspace title callback must be callable.")
         if legacy_icon is not None and not callable(legacy_icon):
             raise ValueError("The legacy workspace icon callback must be callable.")
+        if history_sessions is not None and not callable(history_sessions):
+            raise ValueError("The workspace session history callback must be callable.")
         if (picker_svg or legacy_icon) and not icon:
             raise ValueError("Provide a workspace emoji for native dropdowns.")
         if icon is not None:
@@ -664,7 +696,8 @@ class WAN2GPPlugin:
         image = "data:image/svg+xml;base64," + base64.b64encode(picker_svg.encode("utf-8")).decode("ascii") if picker_svg else None
         self._workspace_providers[group] = WorkspaceProvider(label or self.name, owns_folder, prepare_delete, legacy_title,
                                                             icon=icon, plugin_icon=self.deepy_workspace_icon,
-                                                            picker_image=image, legacy_icon=legacy_icon)
+                                                            picker_image=image, legacy_icon=legacy_icon,
+                                                            history_sessions=history_sessions, app_name=self.name)
 
     def register_deepy_prime_instructions(self, instructions: str) -> None:
         """Append standing rules for this plugin's Prime jobs, before each run's own instructions."""
@@ -771,6 +804,7 @@ class PluginManager:
         self.server_config: Optional[Dict[str, Any]] = None
         self.server_config_filename: str = ""
         self._plugin_metadata_cache: Dict[str, tuple[Optional[int], Optional[Dict[str, Any]]]] = {}
+        self._git_updates: Dict[str, bool] = {}
 
     def set_server_config(self, server_config: Optional[Dict[str, Any]], server_config_filename: str = "") -> None:
         self.server_config = server_config if isinstance(server_config, dict) else None
@@ -1295,7 +1329,7 @@ class PluginManager:
             local_entry = local_map.get(plugin_id)
             if base_entry and local_entry:
                 comparison = compare_release_metadata(local_entry, base_entry)
-                if comparison > 0:
+                if comparison > 0 or (comparison == 0 and local_entry.get("last_check")):
                     merged_entry = dict(local_entry)
                     merged_entry["type"] = merge_plugin_types(local_entry.get("type"), base_entry.get("type"))
                 else:
@@ -1406,6 +1440,37 @@ class PluginManager:
             return ""
         return ""
 
+    def _check_git_update(self, plugin_id: str, url: str) -> Optional[bool]:
+        """Check the branch Update would pull. Only run on explicit refresh, never on a UI redraw."""
+        path = self._plugin_action_dir(plugin_id)
+        if not path or not os.path.isdir(os.path.join(path, ".git")):
+            return None
+        try:
+            with git.Repo(path) as repo:
+                if repo.head.is_detached or normalize_plugin_url(repo.remotes.origin.url) != url:
+                    return None
+                branch = repo.active_branch.path
+                result = subprocess.run(
+                    [git.Git.GIT_PYTHON_GIT_EXECUTABLE, "ls-remote", "--heads", url, branch],
+                    env={**os.environ, **GIT_NO_PROMPT}, capture_output=True, timeout=10, check=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                remote = result.stdout.split()
+                if len(remote) != 2 or remote[1] != branch.encode():
+                    return None
+                tip = remote[0].decode("ascii")
+                if repo.head.commit.hexsha == tip:
+                    return False
+                # Local commits ahead of origin do not constitute an update.
+                return not repo.is_valid_object(tip, "commit") or not repo.is_ancestor(repo.commit(tip), repo.head.commit)
+        except (git.GitError, OSError, ValueError, AttributeError, subprocess.SubprocessError):
+            return None
+
+    def plugin_update_available(self, plugin_id: str, remote: Dict[str, Any], installed: Dict[str, Any]) -> bool:
+        if plugin_id in self._git_updates:
+            return self._git_updates[plugin_id]
+        return compare_release_metadata(remote, installed) > 0
+
     def refresh_catalog(self, installed_only: bool = True, use_remote: bool = True) -> Dict[str, int]:
         base_entries = self.load_catalog_entries(use_remote=False)
         local_entries = self.load_local_catalog_entries()
@@ -1466,6 +1531,7 @@ class PluginManager:
             base_entry = target.get("base_entry", {})
             info_entry = target.get("info_entry", {})
             checked += 1
+            self._git_updates.pop(plugin_id, None)
             metadata = self._fetch_plugin_json(url, quiet=True)
             if not metadata:
                 continue
@@ -1481,7 +1547,10 @@ class PluginManager:
             catalog_entry = self._normalize_catalog_entry(catalog_entry)
             existing_entry = local_map.get(plugin_id, {})
             if info_entry:
-                if compare_release_metadata(catalog_entry, info_entry) > 0:
+                git_update = self._check_git_update(plugin_id, url)
+                if git_update is not None:
+                    self._git_updates[plugin_id] = git_update
+                if self.plugin_update_available(plugin_id, catalog_entry, info_entry):
                     updates_available += 1
             elif existing_entry:
                 if compare_release_metadata(catalog_entry, existing_entry) > 0:
@@ -1496,6 +1565,7 @@ class PluginManager:
     def record_plugin_metadata(self, plugin_id: str, url: str = "") -> bool:
         if not plugin_id:
             return False
+        self._git_updates.pop(plugin_id, None)
         url = normalize_plugin_url(url)
         plugin_path = os.path.join(self.plugins_dir, plugin_id)
         metadata = self._load_plugin_metadata(plugin_path) if os.path.isdir(plugin_path) else None
@@ -1688,8 +1758,9 @@ class PluginManager:
                 return f"[Error] Update failed: could not resolve remote branch for '{plugin_id}'."
 
             if local_commit == remote_commit:
-                 self.record_plugin_metadata(plugin_id)
-                 return f"[Info] Plugin '{plugin_id}' is already up to date."
+                self.record_plugin_metadata(plugin_id)
+                self._git_updates[plugin_id] = False
+                return f"[Info] Plugin '{plugin_id}' is already up to date."
 
             if progress is not None: progress(0.6, desc=f"Pulling updates for '{plugin_id}'...")
             origin.pull()
@@ -1701,6 +1772,7 @@ class PluginManager:
 
             if progress is not None: progress(1.0, desc="Update complete.")
             self.record_plugin_metadata(plugin_id)
+            self._git_updates[plugin_id] = False
             return f"[Success] Plugin '{plugin_id}' updated. Please restart WanGP for changes to take effect."
         except git.exc.GitCommandError as e:
             traceback.print_exc()
@@ -1887,6 +1959,11 @@ class PluginManager:
         if navigation:
             _ACTIVE_APP_NAVIGATION[plugin_id] = navigation
         for group, provider in plugin._workspace_providers.items():
+            if provider.history_sessions:
+                path = next((app.path for app in plugin._web_apps if app.path == plugin.app_url), None)
+                if path is None and len(plugin._web_apps) == 1:
+                    path = plugin._web_apps[0].path
+                provider = replace(provider, app_path=path or "")
             _ACTIVE_WORKSPACE_PROVIDERS[f"{plugin_id}:{group}"] = provider
         toolbox = plugin._deepy_toolbox
         if toolbox is None:
@@ -1938,6 +2015,7 @@ class PluginManager:
                 for name, obj in inspect.getmembers(module, inspect.isclass):
                     if issubclass(obj, WAN2GPPlugin) and obj != WAN2GPPlugin:
                         plugin = obj()
+                        plugin._plugin_manager = self
                         self._apply_metadata_to_plugin(plugin, metadata, plugin_dir_name in SYSTEM_PLUGINS)
                         if is_bundled:
                             plugin.uninstallable = False
@@ -2017,6 +2095,10 @@ class PluginManager:
                         setattr(plugin, global_name, None)
                     elif global_name in global_references:
                         setattr(plugin, global_name, global_references[global_name])
+                    elif not hasattr(plugin, global_name):
+                        # Optional callbacks can disappear between host versions.
+                        # Preserve a plugin's own fallback if it supplied one.
+                        setattr(plugin, global_name, None)
                 # Update any saved workspace paths before the gallery opens its catalog.
                 migrate = getattr(plugin, "migrate_app_data", None)
                 if callable(migrate):
@@ -2066,20 +2148,39 @@ class PluginManager:
         return data
         
     def run_component_insertion_and_setup(self, all_components: Dict[str, Any]):
+        # Older extensions listen for changes here and insert a panel after the last custom settings row.
+        # The host now updates those rows directly. Only create the legacy event when requested.
+        trigger_id = "custom_settings_visibility_trigger"
+        rows = all_components.get("custom_settings_rows")
+        if rows and trigger_id not in all_components and any(trigger_id in plugin.component_requests for plugin in self.plugins.values()):
+            video, audio, mode = all_components["custom_visibility_inputs"]
+            with rows[-1].parent as parent:
+                trigger = gr.JSON(visible=False)
+            parent.children.remove(trigger)
+            parent.children.insert(parent.children.index(rows[-1]) + 1, trigger)
+            gr.on([video.change, audio.change, mode.input], fn=None, inputs=[video, audio, mode], outputs=trigger,
+                  js="(video, audio, mode) => ({video, audio, mode})", queue=False, show_progress="hidden", api_name=False)
+            all_components[trigger_id] = trigger
+
         all_insert_requests: List[InsertAfterRequest] = []
 
         for plugin_id, plugin in self.plugins.items():
             try:
-                for comp_id in plugin.component_requests:
-                    if comp_id in all_components and (not hasattr(plugin, comp_id) or getattr(plugin, comp_id) is None):
-                        setattr(plugin, comp_id, all_components[comp_id])
-
                 requested_components = {
                     comp_id: all_components[comp_id]
                     for comp_id in plugin.component_requests
                     if comp_id in all_components
                 }
-                
+                # The Edit form has its own controls. Legacy callbacks close over self, so keep
+                # Generate's bindings intact and give Edit its own view of the same plugin.
+                legacy_edit = trigger_id in requested_components and all_components.get("edit_mode", False)
+                if legacy_edit:
+                    plugin = copy.copy(plugin)
+                    plugin._insert_after_requests = []
+                for comp_id, component in requested_components.items():
+                    if legacy_edit or getattr(plugin, comp_id, None) is None:
+                        setattr(plugin, comp_id, component)
+
                 plugin.post_ui_setup(requested_components)
                 
                 insert_requests = getattr(plugin, '_insert_after_requests', [])
